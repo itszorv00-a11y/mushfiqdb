@@ -17,15 +17,15 @@ mushfiqdb> SELECT name, age FROM users WHERE age > 25 ORDER BY id;
 
 | Layer | What ships | Where |
 |---|---|---|
-| Storage | 4 KiB pages, super page with CRC32, write-back buffer pool, freelist | `src/pager.rs` |
+| Storage | 4 KiB pages, super page with CRC32, **bounded clock-sweep buffer pool** (16 MiB, no fsync on eviction), freelist | `src/pager.rs` |
 | Index | B+tree with leaf chaining, splits, order-preserving key encoding | `src/btree.rs` |
 | Durability | WAL with CRC frames, fsync-before-commit, checkpoint, torn-write recovery | `src/wal.rs` |
 | Concurrency | MVCC version chains, snapshot reads, first-committer-wins, GC | `src/mvcc.rs` |
 | SQL | CREATE/DROP TABLE, CREATE/DROP INDEX, INSERT (multi-row), SELECT with JOIN / GROUP BY / HAVING / LIKE / IN / BETWEEN / IS NULL / ORDER BY / LIMIT-OFFSET / **AS OF time-travel**, UPDATE, DELETE, BEGIN/COMMIT/ROLLBACK, PRAGMA | `src/sql.rs`, `src/exec.rs` |
-| Indexing | secondary B+tree indexes with automatic maintenance on INSERT/UPDATE/DELETE, index-backed equality lookups, index persistence across restart | `src/catalog.rs`, `src/engine.rs` |
+| Indexing | secondary B+tree indexes with automatic maintenance on INSERT/UPDATE/DELETE, index-backed **equality lookups and range scans** (`>`, `>=`, `<`, `<=`, `BETWEEN`), index persistence across restart | `src/catalog.rs`, `src/engine.rs` |
 | Time travel | `SELECT ... AS OF <commit_ts>` reads any past MVCC snapshot (version chains already in the tree) | `src/mvcc.rs`, `src/sql.rs` |
-| Planner | pk-literal → IndexScan, indexed col → IndexProbe, else SeqScan + Filter; Project / Sort / Limit pipeline | `src/engine.rs`, `src/exec.rs` |
-| Replication | Raft over TCP: elections, log matching, majority commit, **persistent term/vote/log + crash restart** | `src/raft.rs` |
+| Planner | pk-literal → IndexScan, indexed col → IndexProbe (eq) or IndexRange (`>/>=/</<=/BETWEEN`), else SeqScan + Filter; Project / Sort / Limit pipeline | `src/engine.rs`, `src/exec.rs` |
+| Replication | Raft over TCP: elections, log matching, majority commit, **PreVote (Ongaro §9.6)**, persistent term/vote/log + crash restart | `src/raft.rs` |
 
 ## Architecture
 
@@ -58,8 +58,10 @@ mushfiqdb> SELECT name, age FROM users WHERE age > 25 ORDER BY id;
 - The data file is cut into fixed **4096-byte pages**; page 0 is a super
   page holding magic (`0x4D53464B`), page size, page count, freelist
   head, and a CRC32 checksum.
-- A write-back buffer pool caches pages; on overflow or checkpoint all
-  dirty pages are written and the file is `sync_all`ed.
+- A bounded **clock-sweep buffer pool** (4096 pages = 16 MiB) caches pages.
+  Eviction clears referenced bits and writes back only dirty victims — never
+  fsyncs, because the WAL is the durability record and replay is idempotent.
+  Checkpoints write all dirty pages and `sync_all`.
 - Freed pages go onto a singly linked freelist stored inside the pages
   themselves.
 
@@ -162,10 +164,11 @@ cargo run --release --example bench   # throughput benchmark
 | Suite | What it proves |
 |---|---|
 | `tests/engine.rs` | end-to-end SQL: DDL, joins, aggregates, transactions, conflicts |
-| `tests/sql_features.rs` | LIKE/IN/BETWEEN/HAVING/LIMIT, secondary indexes (maintenance + restart), time travel |
+| `tests/sql_features.rs` | LIKE/IN/BETWEEN/HAVING/LIMIT, secondary indexes (maintenance + restart + **range scans**), time travel |
+| `tests/pager.rs` | buffer pool stays bounded under eviction; dirty victims never lose data after flush/reopen |
 | `tests/sim.rs` | **deterministic simulation**: 6 seeded traces × 400 ops mixing inserts, updates, deletes, transactions, rollbacks, checkpoints, and hard crashes — every trace verified against a model |
 | `tests/stress.rs` | model-based B+tree fuzz, crash-recovery fuzz (kill mid-commit, replay must converge), concurrent sessions |
-| `tests/raft.rs` | live 3-node cluster: election, replication, convergence + **SIGKILL all nodes, restart, committed state survives** |
+| `tests/raft.rs` | live 3-node cluster: election, replication, convergence + **SIGKILL all nodes, restart, committed state survives**; PreVote grant rules unit-tested in `src/raft.rs` |
 
 ## Benchmarks
 
@@ -192,7 +195,10 @@ B+tree descent) show the engine's real speed.
 | Page storage + B+tree from scratch | ✅ | ✅ | ❌ (pluggable KV) | ✅ |
 | WAL with fsync-before-ack | ✅ | ❌ | ✅ (Raft log) | ✅ |
 | MVCC snapshot isolation | ✅ | ❌ | ✅ | ✅ |
-| Secondary indexes | ✅ | ❌ | ✅ | ✅ |
+| Secondary indexes (equality) | ✅ | ❌ | ✅ | ✅ |
+| Secondary indexes (range scans) | ✅ | ❌ | ❌ | ✅ |
+| Bounded buffer pool with eviction | ✅ | ❌ (in-memory) | ✅ | ✅ |
+| Raft PreVote (no disruptive restarts) | ✅ | ❌ | ❌ | ❌ |
 | Time-travel queries (`AS OF`) | ✅ | ❌ | ✅ | ❌ |
 | Raft replication w/ persistent log | ✅ | ❌ | ✅ | ❌ (single-node) |
 | SIGKILL-crash recovery tests | ✅ | ❌ | ✅ (simulated) | ✅ |
@@ -209,8 +215,14 @@ index all survive SIGKILL** — and it does it with zero dependencies.
 - Single session per engine instance (commits serialized under a mutex);
   no multi-connection server pool.
 - B+tree deletes never merge or rebalance nodes.
-- Secondary indexes are single-column, equality-lookup only (INT/TEXT), and
-  are not MVCC-versioned (visibility is resolved on the main tree).
-- Raft: retry-after-timeout may double-submit an entry; no snapshotting or
-  membership changes.
+- Secondary indexes are single-column (INT/TEXT) and are not MVCC-versioned
+  (visibility is resolved on the main tree).
+- Raft: retry-after-timeout may double-submit an entry; no snapshotting,
+  membership changes, or CheckQuorum yet (PreVote is in).
+
+## Research grounding
+
+The design decisions are mapped against ~50 papers (LeanStore/Umbra MVCC GC,
+ARIES, Ongaro's dissertation, SIGMOD'25 commit protocols, and more) with an
+honest shipped-vs-roadmap status per paper: see [docs/RESEARCH.md](docs/RESEARCH.md).
 - The whole database is a single file plus WAL; no compression.

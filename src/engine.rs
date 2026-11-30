@@ -8,7 +8,7 @@
 
 use crate::btree;
 use crate::catalog::{Catalog, TableMeta};
-use crate::exec::{AggFunc, ExprAst, Plan, Schema};
+use crate::exec::{AggFunc, ExprAst, Plan, RangeBound, Schema};
 use crate::mvcc::{self, Tx, Version, WriteOp};
 use crate::pager::Pager;
 use crate::sql::{parse_statements, FromClause, SelectItem, SelectStmt, Stmt};
@@ -528,6 +528,35 @@ fn build_scan_plan(
                             table: tidx,
                             index: ii,
                             key: coerced,
+                        });
+                        break;
+                    }
+                    if let Some((mut positions, lo, hi)) =
+                        ExprAst::find_col_range(&conjuncts, schema, cpos)
+                    {
+                        let ty = meta.columns[cpos].ty;
+                        let coerce_bound = |b: RangeBound| -> Option<RangeBound> {
+                            coerce(b.val.clone(), ty)
+                                .ok()
+                                .map(|val| RangeBound { val, inc: b.inc })
+                        };
+                        let (lo, hi) = match (lo.map(coerce_bound), hi.map(coerce_bound)) {
+                            (Some(lo), Some(hi)) => (lo, hi),
+                            _ => continue,
+                        };
+                        if lo.is_none() && hi.is_none() {
+                            continue;
+                        }
+                        positions.sort_unstable();
+                        positions.dedup();
+                        for &p in positions.iter().rev() {
+                            conjuncts.remove(p);
+                        }
+                        base = Some(Plan::IndexRange {
+                            table: tidx,
+                            index: ii,
+                            lo,
+                            hi,
                         });
                         break;
                     }
@@ -1317,6 +1346,140 @@ impl Drop for Database {
             if inner.tx.is_none() {
                 let _ = inner.checkpoint();
             }
+        }
+    }
+}
+
+#[cfg(test)]
+mod planner_tests {
+    use super::*;
+    use crate::catalog::{Column, IndexMeta};
+    use crate::exec::{CmpOp, Expr};
+
+    fn table_meta() -> TableMeta {
+        TableMeta {
+            id: 1,
+            name: "t".into(),
+            root: 1,
+            columns: vec![
+                Column {
+                    name: "id".into(),
+                    ty: Type::Int,
+                    primary: true,
+                },
+                Column {
+                    name: "age".into(),
+                    ty: Type::Int,
+                    primary: false,
+                },
+                Column {
+                    name: "city".into(),
+                    ty: Type::Text,
+                    primary: false,
+                },
+            ],
+            indexes: vec![
+                IndexMeta {
+                    name: "age_idx".into(),
+                    column: "age".into(),
+                    root: 2,
+                },
+                IndexMeta {
+                    name: "city_idx".into(),
+                    column: "city".into(),
+                    root: 3,
+                },
+            ],
+        }
+    }
+
+    fn col(name: &str) -> ExprAst {
+        ExprAst::QCol {
+            table: None,
+            name: name.into(),
+        }
+    }
+
+    fn lit(v: Value) -> ExprAst {
+        ExprAst::Lit(v)
+    }
+
+    fn cmp(op: CmpOp, l: ExprAst, r: ExprAst) -> ExprAst {
+        ExprAst::Cmp {
+            op,
+            l: Box::new(l),
+            r: Box::new(r),
+        }
+    }
+
+    #[test]
+    fn range_predicates_choose_index_range_plan() {
+        let meta = table_meta();
+        let schema = Schema::from_table(&meta, None);
+        let sel = ExprAst::And(
+            Box::new(cmp(CmpOp::Ge, col("age"), lit(Value::Int(30)))),
+            Box::new(cmp(CmpOp::Lt, col("age"), lit(Value::Int(40)))),
+        );
+        let plan = build_scan_plan(0, &meta, &schema, Some(&sel)).unwrap();
+        match plan {
+            Plan::IndexRange { index, lo, hi, .. } => {
+                assert_eq!(index, 0);
+                assert_eq!(lo.map(|b| b.val), Some(Value::Int(30)));
+                assert_eq!(hi.map(|b| b.val), Some(Value::Int(40)));
+            }
+            other => panic!("expected IndexRange, got {:?}", other),
+        }
+    }
+
+    #[test]
+    fn between_uses_index_range_and_keeps_other_conjuncts() {
+        let meta = table_meta();
+        let schema = Schema::from_table(&meta, None);
+        let sel = ExprAst::And(
+            Box::new(ExprAst::Between {
+                e: Box::new(col("age")),
+                lo: Box::new(lit(Value::Int(10))),
+                hi: Box::new(lit(Value::Int(20))),
+                negated: false,
+            }),
+            Box::new(cmp(CmpOp::Gt, col("id"), lit(Value::Int(5)))),
+        );
+        let plan = build_scan_plan(0, &meta, &schema, Some(&sel)).unwrap();
+        match plan {
+            Plan::Filter {
+                src,
+                expr: Expr::Cmp { op, .. },
+                ..
+            } => {
+                assert!(matches!(op, CmpOp::Gt));
+                match *src {
+                    Plan::IndexRange { index, .. } => assert_eq!(index, 0),
+                    other => panic!("expected IndexRange under filter, got {:?}", other),
+                }
+            }
+            other => panic!("expected Filter over IndexRange, got {:?}", other),
+        }
+    }
+
+    #[test]
+    fn eq_predicates_still_prefer_point_probe() {
+        let meta = table_meta();
+        let schema = Schema::from_table(&meta, None);
+        let sel = cmp(CmpOp::Eq, col("age"), lit(Value::Int(7)));
+        let plan = build_scan_plan(0, &meta, &schema, Some(&sel)).unwrap();
+        assert!(matches!(plan, Plan::IndexProbe { index: 0, .. }));
+    }
+
+    #[test]
+    fn text_literal_on_int_column_does_not_use_index() {
+        let meta = table_meta();
+        let schema = Schema::from_table(&meta, None);
+        let sel = cmp(CmpOp::Ge, col("age"), lit(Value::Text("abc".into())));
+        let plan = build_scan_plan(0, &meta, &schema, Some(&sel)).unwrap();
+        match plan {
+            Plan::SeqScan { .. } => {}
+            Plan::Filter { src, .. } => assert!(matches!(*src, Plan::SeqScan { .. })),
+            other => panic!("index must not be used, got {:?}", other),
         }
     }
 }

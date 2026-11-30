@@ -326,6 +326,97 @@ impl ExprAst {
         None
     }
 
+    /// Range bounds for `col` among top-level conjuncts: `>`, `>=`, `<`, `<=`
+    /// and non-negated `BETWEEN`. Returns the consumed conjunct positions
+    /// plus the merged lower/upper bounds. NULL literals are rejected (SQL
+    /// comparisons with NULL are never true, so no index range applies).
+    pub fn find_col_range(
+        conjuncts: &[ExprAst],
+        schema: &Schema,
+        col: usize,
+    ) -> Option<(Vec<usize>, Option<RangeBound>, Option<RangeBound>)> {
+        let mut positions = Vec::new();
+        let mut lo: Option<RangeBound> = None;
+        let mut hi: Option<RangeBound> = None;
+        for (i, c) in conjuncts.iter().enumerate() {
+            let take = |l: &ExprAst, op: CmpOp| -> Option<RangeBound> {
+                let v = match l {
+                    ExprAst::Lit(v) => v,
+                    _ => return None,
+                };
+                if matches!(v, Value::Null) {
+                    return None;
+                }
+                Some(RangeBound {
+                    val: v.clone(),
+                    inc: matches!(op, CmpOp::Ge | CmpOp::Le),
+                })
+            };
+            match c {
+                ExprAst::Cmp { op, l, r } => {
+                    let bound = |want_lower: bool| -> Option<RangeBound> {
+                        if let ExprAst::QCol { table, name } = l.as_ref() {
+                            if schema.resolve(table.as_deref(), name) == Some(col) {
+                                let lower = matches!(*op, CmpOp::Gt | CmpOp::Ge);
+                                if lower == want_lower {
+                                    return take(r.as_ref(), *op);
+                                }
+                            }
+                        }
+                        if let ExprAst::QCol { table, name } = r.as_ref() {
+                            if schema.resolve(table.as_deref(), name) == Some(col) {
+                                let lower = matches!(*op, CmpOp::Lt | CmpOp::Le);
+                                if lower == want_lower {
+                                    return take(l.as_ref(), *op);
+                                }
+                            }
+                        }
+                        None
+                    };
+                    if let Some(b) = bound(true) {
+                        lo = Some(b);
+                        positions.push(i);
+                    } else if let Some(b) = bound(false) {
+                        hi = Some(b);
+                        positions.push(i);
+                    }
+                }
+                ExprAst::Between {
+                    e,
+                    lo: blo,
+                    hi: bhi,
+                    negated: false,
+                } => {
+                    if let ExprAst::QCol { table, name } = e.as_ref() {
+                        if schema.resolve(table.as_deref(), name) == Some(col) {
+                            if let (ExprAst::Lit(vl), ExprAst::Lit(vh)) =
+                                (blo.as_ref(), bhi.as_ref())
+                            {
+                                if !matches!(vl, Value::Null) && !matches!(vh, Value::Null) {
+                                    lo = Some(RangeBound {
+                                        val: vl.clone(),
+                                        inc: true,
+                                    });
+                                    hi = Some(RangeBound {
+                                        val: vh.clone(),
+                                        inc: true,
+                                    });
+                                    positions.push(i);
+                                }
+                            }
+                        }
+                    }
+                }
+                _ => {}
+            }
+        }
+        if positions.is_empty() {
+            None
+        } else {
+            Some((positions, lo, hi))
+        }
+    }
+
     /// Collect aggregate calls in evaluation order (deduplicated by label).
     pub fn collect_aggs(e: &ExprAst, out: &mut Vec<ExprAst>) {
         match e {
@@ -475,6 +566,13 @@ pub fn eval(expr: &Expr, row: &[Value]) -> DbResult<Value> {
     })
 }
 
+/// One side of an index range scan: a value and whether it is inclusive.
+#[derive(Debug)]
+pub struct RangeBound {
+    pub val: Value,
+    pub inc: bool,
+}
+
 #[derive(Debug)]
 pub enum Plan {
     SeqScan {
@@ -489,6 +587,14 @@ pub enum Plan {
         table: usize,
         index: usize,
         key: Value,
+    },
+    /// Secondary-index range scan: pks whose indexed value falls in the
+    /// (possibly open-ended) [lo, hi] window, then row fetch.
+    IndexRange {
+        table: usize,
+        index: usize,
+        lo: Option<RangeBound>,
+        hi: Option<RangeBound>,
     },
     Join {
         left: Box<Plan>,
@@ -623,6 +729,48 @@ pub fn run_plan(
                     Ok(Vec::new())
                 }
             }
+        }
+        Plan::IndexRange {
+            table,
+            index,
+            lo,
+            hi,
+        } => {
+            let meta = &tables[*table];
+            let iroot = meta.indexes[*index].root;
+            let start = match lo {
+                Some(b) => {
+                    let mut k = b.val.encode_key_delimited()?;
+                    if !b.inc {
+                        k.push(0xFF);
+                    }
+                    Some(k)
+                }
+                None => None,
+            };
+            let stop = match hi {
+                Some(b) => {
+                    let mut k = b.val.encode_key_delimited()?;
+                    if b.inc {
+                        k.push(0xFF);
+                    }
+                    Some(k)
+                }
+                None => None,
+            };
+            let entries =
+                crate::btree::scan_until(pager, iroot, start.as_deref(), stop.as_deref())?;
+            let mut rows = Vec::new();
+            for (k, _) in entries {
+                let n = crate::types::decoded_key_len(&k)?;
+                let pk = &k[n..];
+                if let Some(raw) = crate::btree::search(pager, meta.root, pk)? {
+                    if let Some(row) = resolve_row(pager, tables, tx, snapshot, *table, pk, raw)? {
+                        rows.push(row);
+                    }
+                }
+            }
+            Ok(rows)
         }
         Plan::IndexProbe { table, index, key } => {
             let meta = &tables[*table];

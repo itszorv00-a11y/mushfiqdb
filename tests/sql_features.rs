@@ -320,3 +320,116 @@ fn time_travel_reads() {
     let bad = format!("SELECT id FROM acc AS OF {}", ts_before + 5);
     assert!(db.exec(&bad).is_err());
 }
+
+#[test]
+fn secondary_index_range_scans() {
+    let dir = tmpdir("idxrange");
+    let db = Database::open(&dir).unwrap();
+    exec(
+        &db,
+        "CREATE TABLE p (id INT PRIMARY KEY, age INT, city TEXT)",
+    );
+    for i in 1..=50 {
+        let age = i % 40;
+        let city = match i % 3 {
+            0 => "dhk",
+            1 => "ctg",
+            _ => "syl",
+        };
+        let sql = format!("INSERT INTO p VALUES ({}, {}, '{}')", i, age, city);
+        exec(&db, &sql);
+    }
+    exec(&db, "CREATE INDEX age_idx ON p(age)");
+    exec(&db, "CREATE INDEX city_idx ON p(city)");
+
+    let count = |d: &Database, sql: &str| -> i64 {
+        let r = exec(d, sql);
+        match cell(&r, 0, 0) {
+            Value::Int(n) => n,
+            other => panic!("bad count {:?} for {}", other, sql),
+        }
+    };
+
+    // Closed and half-open integer windows.
+    assert_eq!(
+        count(&db, "SELECT COUNT(*) FROM p WHERE age >= 30 AND age < 40"),
+        10
+    );
+    assert_eq!(count(&db, "SELECT COUNT(*) FROM p WHERE age > 35"), 4);
+    assert_eq!(
+        count(&db, "SELECT COUNT(*) FROM p WHERE age BETWEEN 10 AND 20"),
+        12
+    );
+    assert_eq!(count(&db, "SELECT COUNT(*) FROM p WHERE age <= 5"), 11);
+
+    // Open-ended upper bound.
+    assert_eq!(count(&db, "SELECT COUNT(*) FROM p WHERE age >= 38"), 2);
+    // Open-ended lower bound.
+    assert_eq!(count(&db, "SELECT COUNT(*) FROM p WHERE age < 3"), 5);
+
+    // Boundary rows are included / excluded exactly per SQL semantics.
+    let r = exec(
+        &db,
+        "SELECT id FROM p WHERE age >= 30 AND age < 40 ORDER BY id",
+    );
+    let got: Vec<i64> = r
+        .rows
+        .iter()
+        .map(|row| match &row[0] {
+            Value::Int(n) => *n,
+            other => panic!("bad id {:?}", other),
+        })
+        .collect();
+    let want: Vec<i64> = (30..=39).collect();
+    assert_eq!(got, want);
+
+    // Text ranges order lexicographically: 'ctg' <= city < 'dhk'.
+    assert_eq!(
+        count(
+            &db,
+            "SELECT COUNT(*) FROM p WHERE city >= 'ctg' AND city < 'dhk'"
+        ),
+        17
+    );
+    assert_eq!(count(&db, "SELECT COUNT(*) FROM p WHERE city >= 'dhk'"), 33);
+
+    // NULL never satisfies a range (nor an equality), on either index.
+    exec(&db, "INSERT INTO p VALUES (51, NULL, NULL)");
+    assert_eq!(count(&db, "SELECT COUNT(*) FROM p WHERE age >= 0"), 50);
+    assert_eq!(count(&db, "SELECT COUNT(*) FROM p WHERE city >= ''"), 50);
+    assert_eq!(
+        count(&db, "SELECT COUNT(*) FROM p WHERE age BETWEEN 0 AND 100"),
+        50
+    );
+
+    // Ranges survive a restart through the persisted catalog.
+    drop(db);
+    let db = Database::open(&dir).unwrap();
+    assert_eq!(
+        count(&db, "SELECT COUNT(*) FROM p WHERE age >= 30 AND age < 40"),
+        10
+    );
+    assert_eq!(
+        count(
+            &db,
+            "SELECT COUNT(*) FROM p WHERE city >= 'ctg' AND city < 'dhk'"
+        ),
+        17
+    );
+
+    // Range + additional filter conjunct stays correct.
+    let r = exec(
+        &db,
+        "SELECT id FROM p WHERE age >= 30 AND age < 40 AND city = 'dhk' ORDER BY id",
+    );
+    let got: Vec<i64> = r
+        .rows
+        .iter()
+        .map(|row| match &row[0] {
+            Value::Int(n) => *n,
+            other => panic!("bad id {:?}", other),
+        })
+        .collect();
+    let want: Vec<i64> = (30..=39).filter(|i| i % 3 == 0).collect();
+    assert_eq!(got, want);
+}

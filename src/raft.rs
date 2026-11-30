@@ -9,8 +9,12 @@
 //! sequence of applied statements.
 //!
 //! This is real Raft core: persistent terms/votes/log, randomized-election
-//! timeouts, log matching, commit-index advancement. Deliberately minimal:
-//! no snapshotting and no membership change.
+//! timeouts, log matching, commit-index advancement, and the pre-vote phase
+//! from Ongaro's dissertation (§9.6): a candidacy first probes peers
+//! without raising its term, and peers refuse to grant while they still
+//! hear from a current leader — so a partitioned or restarted-stale server
+//! cannot depose a healthy leader by inflating its term. Deliberately
+//! minimal: no snapshotting and no membership change.
 //!
 //! Persistence layout (inside the node's data directory):
 //! - `raft_meta`: one atomic frame `[len][crc][term][voted_for][commit][applied]`
@@ -32,6 +36,8 @@ use std::time::{Duration, Instant};
 
 const MSG_REQUEST_VOTE: u8 = 1;
 const MSG_REQUEST_VOTE_RESP: u8 = 2;
+const MSG_PRE_VOTE: u8 = 5;
+const MSG_PRE_VOTE_RESP: u8 = 6;
 const MSG_APPEND_ENTRIES: u8 = 3;
 const MSG_APPEND_ENTRIES_RESP: u8 = 4;
 const MSG_CLIENT_SUBMIT: u8 = 10;
@@ -398,7 +404,46 @@ impl RaftNode {
         })
     }
 
+    /// Pre-vote phase (Ongaro §9.6): probe peers with the term we *would*
+    /// campaign for, without incrementing our term or voting for self.
+    /// Only a majority of pre-votes promotes the probe to a real election.
+    fn pre_vote(&mut self) -> bool {
+        let next_term = self.role.term + 1;
+        let payload = encode_vote(
+            next_term,
+            self.id,
+            self.last_log_index(),
+            self.last_log_term(),
+        );
+        let mut granted = 1;
+        for (pid, addr) in &self.peers {
+            if *pid == self.id {
+                continue;
+            }
+            if let Some(resp) = self.rpc(*pid, addr, MSG_PRE_VOTE, &payload) {
+                if let Ok((term, vote)) = parse_vote_resp(&resp) {
+                    if term > self.role.term {
+                        self.role.term = term;
+                        self.role.voted_for = None;
+                        self.role.leader = None;
+                        let _ = self.persist_meta();
+                        return false;
+                    }
+                    if vote {
+                        granted += 1;
+                    }
+                }
+            }
+        }
+        granted >= self.majority()
+    }
+
     fn start_election(&mut self) {
+        if !self.pre_vote() {
+            self.last_heartbeat = Instant::now();
+            self.election_deadline = random_deadline();
+            return;
+        }
         self.role.term += 1;
         self.role.voted_for = Some(self.id);
         self.role.leader = None;
@@ -568,6 +613,14 @@ impl RaftNode {
                 put_u8(&mut resp, grant as u8);
                 let _ = write_frame(&mut stream, &frame(MSG_REQUEST_VOTE_RESP, &resp));
             }
+            MSG_PRE_VOTE => {
+                let (term, candidate, last_idx, last_term) = parse_vote(body);
+                let grant = self.handle_pre_vote(term, candidate, last_idx, last_term);
+                let mut resp = Vec::new();
+                put_u64(&mut resp, self.role.term);
+                put_u8(&mut resp, grant as u8);
+                let _ = write_frame(&mut stream, &frame(MSG_PRE_VOTE_RESP, &resp));
+            }
             MSG_APPEND_ENTRIES => {
                 let (term, leader, prev_idx, prev_term, entries, commit) = parse_append(body);
                 let resp = self.handle_append(term, leader, prev_idx, prev_term, entries, commit);
@@ -581,6 +634,22 @@ impl RaftNode {
             }
             _ => {}
         }
+    }
+
+    /// Pre-vote grant rule (Ongaro §9.6 + leader-stickiness as deployed in
+    /// etcd/CockroachDB): refuse while a leader — including ourselves — is
+    /// believed current, and require the candidate's log to be at least as
+    /// up to date. Never mutates durable state.
+    fn handle_pre_vote(&self, term: u64, _candidate: u64, last_idx: u64, last_term: u64) -> bool {
+        if self.is_leader() || term != self.role.term + 1 {
+            return false;
+        }
+        let leader_fresh =
+            self.role.leader.is_some() && self.last_heartbeat.elapsed() <= self.election_deadline;
+        if leader_fresh {
+            return false;
+        }
+        (last_term, last_idx) >= (self.last_log_term(), self.last_log_index())
     }
 
     fn handle_request_vote(
@@ -830,5 +899,91 @@ impl RaftClient {
             }
             _ => Err(DbError::Io("unexpected reply".into())),
         }
+    }
+}
+
+#[cfg(test)]
+mod prevote_tests {
+    use super::*;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    fn node(leader: Option<u64>, term: u64, fresh_contact: bool) -> RaftNode {
+        static SEQ: AtomicUsize = AtomicUsize::new(0);
+        let dir = std::env::temp_dir().join(format!(
+            "mushfiq-raft-prevote-{}-{}",
+            std::process::id(),
+            SEQ.fetch_add(1, Ordering::SeqCst)
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let db = Arc::new(Database::open(&dir).unwrap());
+        let (store, _, _) = RaftStore::open(&dir).unwrap();
+        let (_, rx) = mpsc::channel();
+        RaftNode {
+            id: 1,
+            peers: vec![(1, "127.0.0.1:1".into())],
+            db,
+            log: vec![LogEntry {
+                term: 2,
+                index: 1,
+                sql: String::new(),
+            }],
+            commit_index: 0,
+            applied: 0,
+            role: Role {
+                term,
+                voted_for: None,
+                leader,
+                votes_granted: 0,
+                next_index: HashMap::new(),
+                match_index: HashMap::new(),
+            },
+            events: rx,
+            last_heartbeat: if fresh_contact {
+                Instant::now()
+            } else {
+                Instant::now() - Duration::from_secs(10)
+            },
+            election_deadline: Duration::from_millis(300),
+            pending_apply: None,
+            store,
+        }
+    }
+
+    #[test]
+    fn current_leader_never_grants_prevote() {
+        let n = node(Some(1), 5, true);
+        assert!(!n.handle_pre_vote(6, 2, 1, 2));
+    }
+
+    #[test]
+    fn follower_with_fresh_leader_denies_prevote() {
+        let n = node(Some(2), 5, true);
+        assert!(!n.handle_pre_vote(6, 2, 1, 2));
+    }
+
+    #[test]
+    fn follower_with_stale_leader_grants_prevote() {
+        let n = node(Some(2), 5, false);
+        assert!(n.handle_pre_vote(6, 2, 1, 2));
+    }
+
+    #[test]
+    fn leaderless_node_grants_prevote() {
+        let n = node(None, 0, true);
+        assert!(n.handle_pre_vote(1, 2, 1, 2));
+    }
+
+    #[test]
+    fn prevote_denied_for_wrong_term() {
+        let n = node(Some(2), 5, false);
+        assert!(!n.handle_pre_vote(7, 2, 1, 2));
+        assert!(!n.handle_pre_vote(5, 2, 1, 2));
+    }
+
+    #[test]
+    fn prevote_denied_for_stale_candidate_log() {
+        let n = node(Some(2), 5, false);
+        assert!(!n.handle_pre_vote(6, 2, 0, 1));
+        assert!(n.handle_pre_vote(6, 2, 2, 2));
     }
 }
