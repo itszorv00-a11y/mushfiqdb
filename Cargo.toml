@@ -1,0 +1,16 @@
+[package]
+name = "mushfiqdb"
+version = "0.1.0"
+edition = "2021"
+description = "A small SQL database engine built from scratch: page storage, B+tree, WAL, MVCC, volcano executor, Raft replication."
+
+[lib]
+name = "mushfiqdb"
+path = "src/lib.rs"
+
+[[bin]]
+name = "mushfiqdb"
+path = "src/main.rs"
+
+[profile.release]
+debug = true
