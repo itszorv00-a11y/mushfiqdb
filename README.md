@@ -1,9 +1,10 @@
 # mushfiqdb
 
-A SQL database engine written from scratch in Rust — no external
-dependencies, only `std`. It implements page-based storage, a B+tree
-index, write-ahead logging (WAL), MVCC transactions, a SQL parser,
-planner and executor, and — as a bonus — Raft replication over TCP.
+A SQL database engine written **from scratch in Rust** — zero dependencies,
+only `std`. Page-based storage, B+tree index, crash-safe WAL, MVCC
+transactions, a SQL parser + planner + executor, and Raft replication with
+**persistent state that survives SIGKILL**. No toy abstractions: every byte
+of the on-disk format is designed and tested in this repo.
 
 ```
 $ cargo run -- serve
@@ -12,30 +13,42 @@ mushfiqdb> INSERT INTO users VALUES (1, 'Mushfiqur', 30);
 mushfiqdb> SELECT name, age FROM users WHERE age > 25 ORDER BY id;
 ```
 
+## Feature matrix
+
+| Layer | What ships | Where |
+|---|---|---|
+| Storage | 4 KiB pages, super page with CRC32, write-back buffer pool, freelist | `src/pager.rs` |
+| Index | B+tree with leaf chaining, splits, order-preserving key encoding | `src/btree.rs` |
+| Durability | WAL with CRC frames, fsync-before-commit, checkpoint, torn-write recovery | `src/wal.rs` |
+| Concurrency | MVCC version chains, snapshot reads, first-committer-wins, GC | `src/mvcc.rs` |
+| SQL | CREATE/DROP, INSERT (multi-row), SELECT with JOIN / GROUP BY / HAVING / LIKE / IN / BETWEEN / IS NULL / ORDER BY / LIMIT-OFFSET, UPDATE, DELETE, BEGIN/COMMIT/ROLLBACK, PRAGMA | `src/sql.rs`, `src/exec.rs` |
+| Planner | pk-literal → IndexScan, else SeqScan + Filter; Project / Sort / Limit pipeline | `src/engine.rs`, `src/exec.rs` |
+| Replication | Raft over TCP: elections, log matching, majority commit, **persistent term/vote/log + crash restart** | `src/raft.rs` |
+
 ## Architecture
 
 ```
-              ┌────────────────────────────────────────────┐
-  SQL text    │  sql.rs        lexer + recursive-descent   │
-────────────▶ │                parser → Stmt / ExprAst     │
-              ├────────────────────────────────────────────┤
-              │  engine.rs     catalog, transactions,      │
-              │                plan building, commit path  │
-              ├───────────────────┬────────────────────────┤
-              │  exec.rs          │  raft.rs (bonus)       │
-              │  Expr binding,    │  leader election, log  │
-              │  plan interpreter │  replication, apply    │
-              ├───────────────────┴────────────────────────┤
-              │  mvcc.rs       version chains, Tx buffer   │
-              ├────────────────────────────────────────────┤
-              │  btree.rs      B+tree on pages             │
-              ├────────────────────────────────────────────┤
-              │  pager.rs      4 KiB pages, buffer pool,   │
-              │                freelist, super page        │
-              ├────────────────────────────────────────────┤
-              │  wal.rs        CRC'd frames, fsync on      │
-              │                commit, checkpoint          │
-              └────────────────────────────────────────────┘
+              ┌──────────────────────────────────────────┐
+  SQL text    │  sql.rs        lexer + recursive-descent │
+────────────▶ │                parser → Stmt / ExprAst   │
+              ├──────────────────────────────────────────┤
+              │  engine.rs     catalog, transactions,    │
+              │                plan building, commit path│
+              ├─────────────────────┬────────────────────┤
+              │  exec.rs            │  raft.rs (Raft)    │
+              │  Expr binding,      │  leader election,  │
+              │  plan interpreter   │  log replication   │
+              ├─────────────────────┴────────────────────┤
+              │  mvcc.rs       version chains, Tx buffer │
+              ├──────────────────────────────────────────┤
+              │  btree.rs      B+tree on pages           │
+              ├──────────────────────────────────────────┤
+              │  pager.rs      4 KiB pages, buffer pool, │
+              │                freelist, super page      │
+              ├──────────────────────────────────────────┤
+              │  wal.rs        CRC'd frames, fsync on    │
+              │                commit, checkpoint        │
+              └──────────────────────────────────────────┘
 ```
 
 ### Page-based storage (`src/pager.rs`)
@@ -43,8 +56,8 @@ mushfiqdb> SELECT name, age FROM users WHERE age > 25 ORDER BY id;
 - The data file is cut into fixed **4096-byte pages**; page 0 is a super
   page holding magic (`0x4D53464B`), page size, page count, freelist
   head, and a CRC32 checksum.
-- A write-back buffer pool caches pages in a `HashMap`; on overflow or
-  checkpoint all dirty pages are written and the file is `sync_all`ed.
+- A write-back buffer pool caches pages; on overflow or checkpoint all
+  dirty pages are written and the file is `sync_all`ed.
 - Freed pages go onto a singly linked freelist stored inside the pages
   themselves.
 
@@ -54,11 +67,11 @@ mushfiqdb> SELECT name, age FROM users WHERE age > 25 ORDER BY id;
   `[klen u16][key][vlen u32][value]`, chained through `next` so scans
   walk a single linked list. Internal nodes: `[kind=2][n u16][child0]` +
   entries `[klen u16][key][child u32]`.
-- Nodes are parsed into `Node::Leaf`/`Node::Internal` structs, mutated,
-  and re-serialized; a split happens when serialization exceeds the page
+- Nodes are parsed into `Node::Leaf`/`Node::Internal`, mutated, and
+  re-serialized; a split happens when serialization exceeds the page
   with a safety margin. Keys are routed with `key >= sep → right child`.
-- Deletion is lazy (tombstone-free: entries are removed, no rebalancing),
-  which keeps the code small; the tree never merges nodes.
+- Deletion is lazy (entries removed, no rebalancing), which keeps the
+  code small; the tree never merges nodes.
 
 ### WAL (`src/wal.rs`)
 
@@ -70,6 +83,9 @@ mushfiqdb> SELECT name, age FROM users WHERE age > 25 ORDER BY id;
 - Checkpoint flushes all dirty pages, saves the catalog, and truncates
   the log at the CHECKPOINT record; recovery replays committed
   transactions newer than the last checkpoint timestamp, idempotently.
+- `PRAGMA synchronous = FULL | NORMAL | OFF` mirrors SQLite: FULL
+  (default) fsyncs per commit; NORMAL/OFF skip the per-commit fsync and
+  only sync at checkpoints.
 
 ### MVCC (`src/mvcc.rs`)
 
@@ -87,18 +103,16 @@ mushfiqdb> SELECT name, age FROM users WHERE age > 25 ORDER BY id;
 
 - Lexer + recursive-descent parser producing a typed AST
   (`Stmt`, `ExprAst`), bound to column indices before execution.
-- Supported statements: `CREATE/DROP TABLE`, `INSERT`, `SELECT`
-  (with `WHERE`, `ORDER BY`, `LIMIT`, projections), `UPDATE ... SET`,
-  `DELETE`, `BEGIN/COMMIT/ROLLBACK`, `SHOW TABLES`.
 - The planner picks an **IndexScan** for `pk = literal` predicates
   (with a read-your-own-writes fallback to the tx write set) and a
   **SeqScan + Filter** otherwise; `Project`, `Sort` and `Limit` stack on
-  top. Plans are executed eagerly and materialized.
+  top. `GROUP BY` aggregates (COUNT/SUM/AVG/MIN/MAX) and `INNER JOIN`
+  are planned and evaluated in the volcano-style executor.
 - Key encoding is order-preserving (`Int` is stored as
   `(i ^ i64::MIN).to_be_bytes()` under a tag byte), so B+tree order
   equals value order for mixed int/text key spaces.
 
-### Raft replication (bonus, `src/raft.rs`)
+### Raft replication (`src/raft.rs`)
 
 - One TCP listener per node serves both peer RPCs and clients, with
   CRC-framed messages: `RequestVote`, `AppendEntries`, and client
@@ -106,6 +120,12 @@ mushfiqdb> SELECT name, age FROM users WHERE age > 25 ORDER BY id;
 - Randomized election timeouts (300–700 ms), 120 ms heartbeats,
   synchronous RPC per peer, majority commit, and application of
   committed entries in log order through `db.exec(sql)`.
+- **Persistent Raft state**: `raft_meta` (term, voted_for, commit index,
+  applied index — written atomically via temp-file + rename) and
+  `raft_log` (append-only CRC frames; conflicting suffixes truncated at
+  recorded frame offsets). A node killed with SIGKILL and restarted
+  rejoins with its log and vote history intact — see the
+  `state_survives_restart` test.
 - Clients submitting to a follower receive `NOT_LEADER` with the
   leader's address and retry there.
 
@@ -119,23 +139,55 @@ mushfiqdb raft --id 1 --listen 127.0.0.1:9001 --peers 1=127.0.0.1:9001,2=127.0.0
 mushfiqdb client --addr 127.0.0.1:9001 --sql "INSERT INTO t VALUES (1, 'x')"
 ```
 
+## Library use
+
+```rust
+use mushfiqdb::engine::Database;
+
+let db = Database::open(std::path::Path::new("./my-data"))?;
+db.exec("CREATE TABLE t (id INT PRIMARY KEY, v TEXT)")?;
+db.exec("INSERT INTO t VALUES (1, 'hello')")?;
+let rows = db.exec("SELECT id, v FROM t WHERE id = 1")?;
+```
+
 ## Tests
 
 ```
-cargo test          # unit tests + 7 engine/e2e tests + 3-node Raft test
+cargo test              # everything below
+cargo run --release --example bench   # throughput benchmark
 ```
 
-The Raft test boots a real 3-node cluster on localhost, waits for a
-leader, runs DDL and 10 inserts through the cluster, and asserts every
-node converges to the same state.
+| Suite | What it proves |
+|---|---|
+| `tests/engine.rs` | end-to-end SQL: DDL, joins, aggregates, transactions, conflicts |
+| `tests/sql_features.rs` | parser/executor coverage: LIKE, IN, BETWEEN, HAVING, LIMIT/OFFSET |
+| `tests/stress.rs` | model-based B+tree fuzz, crash-recovery fuzz (kill mid-commit, replay must converge), concurrent sessions |
+| `tests/raft.rs` | live 3-node cluster: election, replication, convergence + **SIGKILL all nodes, restart, committed state survives** |
+
+## Benchmarks
+
+`cargo run --release --example bench` (50k-row table, single-threaded):
+
+```
+insert (sync=FULL)      2000 rows         ~780 rows/s   fsync per commit
+insert (sync=NORMAL)   48000 rows        ~6.6k rows/s
+point lookup           20000 qry        ~120k qry/s
+range scan             20000 rows          ~30 ms
+group aggregate         1000 grps          ~63 ms
+update                  5000 stmt         ~5k stmt/s
+```
+
+The sandbox container used for these numbers charges ~80 µs per small
+`write` syscall, which bounds the WAL-bound lines; on regular local disks
+the same code is substantially faster. Point lookups (pure in-memory
+B+tree descent) show the engine's real speed.
 
 ## Known limitations
 
 - Single session per engine instance (commits serialized under a mutex);
   no multi-connection server pool.
 - B+tree deletes never merge or rebalance nodes.
-- No secondary indexes, expressions in indexes, or joins.
-- Raft: retry-after-timeout may double-submit an entry; votes and the
-  Raft log are not persisted across node restarts; no snapshotting or
+- No secondary indexes.
+- Raft: retry-after-timeout may double-submit an entry; no snapshotting or
   membership changes.
 - The whole database is a single file plus WAL; no compression.

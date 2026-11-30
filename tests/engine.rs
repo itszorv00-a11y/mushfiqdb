@@ -6,18 +6,15 @@ use mushfiqdb::types::{DbError, Value};
 use std::path::PathBuf;
 
 fn tmpdir(name: &str) -> PathBuf {
-    let dir = std::env::temp_dir().join(format!(
-        "mushfiq-e2e-{}-{}",
-        name,
-        std::process::id()
-    ));
+    let dir = std::env::temp_dir().join(format!("mushfiq-e2e-{}-{}", name, std::process::id()));
     let _ = std::fs::remove_dir_all(&dir);
     std::fs::create_dir_all(&dir).unwrap();
     dir
 }
 
 fn exec(db: &Database, sql: &str) -> QueryResult {
-    db.exec(sql).unwrap_or_else(|e| panic!("exec {:?} failed: {}", sql, e))
+    db.exec(sql)
+        .unwrap_or_else(|e| panic!("exec {:?} failed: {}", sql, e))
 }
 
 fn must_fail(db: &Database, sql: &str, check: impl Fn(&DbError) -> bool) {
@@ -39,10 +36,16 @@ fn sql_lifecycle() {
     let dir = tmpdir("lifecycle");
     let db = Database::open(&dir).unwrap();
 
-    exec(&db, "CREATE TABLE users (id INT PRIMARY KEY, name TEXT, age INT, active BOOL)");
+    exec(
+        &db,
+        "CREATE TABLE users (id INT PRIMARY KEY, name TEXT, age INT, active BOOL)",
+    );
     exec(&db, "INSERT INTO users VALUES (1, 'Rahim', 30, TRUE), (2, 'Karim', 25, TRUE), (3, 'Salma', 41, FALSE)");
 
-    let res = exec(&db, "SELECT id, name FROM users WHERE age > 26 ORDER BY id DESC");
+    let res = exec(
+        &db,
+        "SELECT id, name FROM users WHERE age > 26 ORDER BY id DESC",
+    );
     assert_eq!(res.rows.len(), 2);
     assert_eq!(int(&res.rows[0][0]), 3);
     assert_eq!(int(&res.rows[1][0]), 1);
@@ -60,7 +63,9 @@ fn sql_lifecycle() {
     assert_eq!(res.rows.len(), 2);
 
     exec(&db, "DROP TABLE users");
-    must_fail(&db, "SELECT * FROM users", |e| matches!(e, DbError::Bind(_)));
+    must_fail(&db, "SELECT * FROM users", |e| {
+        matches!(e, DbError::Bind(_))
+    });
 }
 
 #[test]
@@ -91,9 +96,11 @@ fn transactions_commit_and_rollback() {
     assert_eq!(res.rows[0][0], Value::Text("x".into()));
 
     must_fail(&db, "COMMIT", |e| matches!(e, DbError::Exec(_)));
-    must_fail(&db, "INSERT INTO t VALUES (1, 'dup')", |e| {
-        matches!(e, DbError::Exec(m) if m.contains("duplicate"))
-    });
+    must_fail(
+        &db,
+        "INSERT INTO t VALUES (1, 'dup')",
+        |e| matches!(e, DbError::Exec(m) if m.contains("duplicate")),
+    );
 }
 
 #[test]
@@ -102,7 +109,10 @@ fn wal_recovery_replays_committed_transactions() {
     {
         let db = Database::open(&dir).unwrap();
         exec(&db, "CREATE TABLE t (id INT PRIMARY KEY, v TEXT)");
-        exec(&db, "INSERT INTO t VALUES (1, 'one'), (2, 'two'), (3, 'three')");
+        exec(
+            &db,
+            "INSERT INTO t VALUES (1, 'one'), (2, 'two'), (3, 'three')",
+        );
         exec(&db, "DELETE FROM t WHERE id = 2");
         exec(&db, "UPDATE t SET v = 'ONE' WHERE id = 1");
         // Simulate a crash: leak the database so Drop's checkpoint never runs
@@ -130,17 +140,11 @@ fn durability_across_restart() {
         let db = Database::open(&dir).unwrap();
         exec(&db, "CREATE TABLE t (id INT PRIMARY KEY, v TEXT)");
         for i in 0..500 {
-            exec(
-                &db,
-                &format!("INSERT INTO t VALUES ({}, 'row-{}')", i, i),
-            );
+            exec(&db, &format!("INSERT INTO t VALUES ({}, 'row-{}')", i, i));
         }
         db.checkpoint().unwrap();
         for i in 500..600 {
-            exec(
-                &db,
-                &format!("INSERT INTO t VALUES ({}, 'row-{}')", i, i),
-            );
+            exec(&db, &format!("INSERT INTO t VALUES ({}, 'row-{}')", i, i));
         }
     }
     let db = Database::open(&dir).unwrap();
@@ -155,8 +159,14 @@ fn ddl_and_type_coercion() {
     let dir = tmpdir("ddl");
     let db = Database::open(&dir).unwrap();
 
-    exec(&db, "CREATE TABLE IF NOT EXISTS m (id INT PRIMARY KEY, x FLOAT, ok BOOL)");
-    exec(&db, "CREATE TABLE IF NOT EXISTS m (id INT PRIMARY KEY, x FLOAT, ok BOOL)");
+    exec(
+        &db,
+        "CREATE TABLE IF NOT EXISTS m (id INT PRIMARY KEY, x FLOAT, ok BOOL)",
+    );
+    exec(
+        &db,
+        "CREATE TABLE IF NOT EXISTS m (id INT PRIMARY KEY, x FLOAT, ok BOOL)",
+    );
     must_fail(&db, "CREATE TABLE m (id INT PRIMARY KEY)", |e| {
         matches!(e, DbError::Bind(_))
     });
@@ -188,12 +198,17 @@ fn text_primary_keys() {
     let dir = tmpdir("textpk");
     let db = Database::open(&dir).unwrap();
     exec(&db, "CREATE TABLE cities (name TEXT PRIMARY KEY, pop INT)");
-    exec(&db, "INSERT INTO cities VALUES ('Dhaka', 21000000), ('Chattogram', 5000000)");
+    exec(
+        &db,
+        "INSERT INTO cities VALUES ('Dhaka', 21000000), ('Chattogram', 5000000)",
+    );
     let res = exec(&db, "SELECT pop FROM cities WHERE name = 'Dhaka'");
     assert_eq!(int(&res.rows[0][0]), 21000000);
-    must_fail(&db, "INSERT INTO cities VALUES ('Dhaka', 1)", |e| {
-        matches!(e, DbError::Exec(m) if m.contains("duplicate"))
-    });
+    must_fail(
+        &db,
+        "INSERT INTO cities VALUES ('Dhaka', 1)",
+        |e| matches!(e, DbError::Exec(m) if m.contains("duplicate")),
+    );
     let res = exec(&db, "SELECT name FROM cities ORDER BY name DESC");
     assert_eq!(res.rows[0][0], Value::Text("Dhaka".into()));
 }
@@ -205,17 +220,29 @@ fn mvcc_version_chains() {
     let mut list = Vec::new();
     mvcc::apply_version(
         &mut list,
-        Version { commit_ts: 1, tombstone: false, payload: b"v1".to_vec() },
+        Version {
+            commit_ts: 1,
+            tombstone: false,
+            payload: b"v1".to_vec(),
+        },
         0,
     );
     mvcc::apply_version(
         &mut list,
-        Version { commit_ts: 3, tombstone: false, payload: b"v3".to_vec() },
+        Version {
+            commit_ts: 3,
+            tombstone: false,
+            payload: b"v3".to_vec(),
+        },
         0,
     );
     mvcc::apply_version(
         &mut list,
-        Version { commit_ts: 5, tombstone: true, payload: Vec::new() },
+        Version {
+            commit_ts: 5,
+            tombstone: true,
+            payload: Vec::new(),
+        },
         0,
     );
 
@@ -236,7 +263,11 @@ fn mvcc_version_chains() {
     // version at or below the floor), dropping v1 and v3.
     mvcc::apply_version(
         &mut list,
-        Version { commit_ts: 7, tombstone: false, payload: b"v7".to_vec() },
+        Version {
+            commit_ts: 7,
+            tombstone: false,
+            payload: b"v7".to_vec(),
+        },
         6,
     );
     let kept: Vec<u64> = list.iter().map(|v| v.commit_ts).collect();

@@ -42,13 +42,10 @@ impl Wal {
     pub fn open(path: &Path) -> DbResult<Wal> {
         let file = OpenOptions::new()
             .read(true)
-            .write(true)
+            .append(true)
             .create(true)
             .open(path)?;
-        Ok(Wal {
-            file,
-            next_lsn: 1,
-        })
+        Ok(Wal { file, next_lsn: 1 })
     }
 
     pub fn append(&mut self, tx: u64, kind: u8, data: &[u8]) -> DbResult<u64> {
@@ -63,7 +60,6 @@ impl Wal {
         put_u32(&mut frame, payload.len() as u32);
         put_u32(&mut frame, crc32(&payload));
         frame.extend_from_slice(&payload);
-        self.file.seek(SeekFrom::End(0))?;
         self.file.write_all(&frame)?;
         Ok(lsn)
     }
@@ -71,6 +67,13 @@ impl Wal {
     pub fn flush(&mut self) -> DbResult<()> {
         self.file.flush()?;
         self.file.sync_data()?;
+        Ok(())
+    }
+
+    /// Push buffered frames to the OS without an fsync (used when the
+    /// synchronous pragma is NORMAL/OFF).
+    pub fn flush_buf(&mut self) -> DbResult<()> {
+        self.file.flush()?;
         Ok(())
     }
 
@@ -104,7 +107,12 @@ impl Wal {
             let kind = r.u8()?;
             let data = payload[r.pos..].to_vec();
             max_lsn = max_lsn.max(lsn);
-            out.push(WalRecord { lsn, tx, kind, data });
+            out.push(WalRecord {
+                lsn,
+                tx,
+                kind,
+                data,
+            });
             pos += 8 + len;
         }
         self.next_lsn = max_lsn + 1;
@@ -127,7 +135,10 @@ impl Wal {
         while pos + 8 <= buf.len() {
             let len = u32::from_le_bytes(buf[pos..pos + 4].try_into().unwrap()) as usize;
             let want_crc = u32::from_le_bytes(buf[pos + 4..pos + 8].try_into().unwrap());
-            if len == 0 || pos + 8 + len > buf.len() || crc32(&buf[pos + 8..pos + 8 + len]) != want_crc {
+            if len == 0
+                || pos + 8 + len > buf.len()
+                || crc32(&buf[pos + 8..pos + 8 + len]) != want_crc
+            {
                 break;
             }
             let payload = &buf[pos + 8..pos + 8 + len];

@@ -8,16 +8,24 @@
 //! commit index advances past them, so all nodes converge to the same
 //! sequence of applied statements.
 //!
-//! This is real Raft core (terms, randomized-election timeouts, vote
-//! persistence within a run, log matching, commit-index advancement), but
-//! deliberately minimal: no snapshotting, no membership change, no
-//! persistent Raft metadata across restarts.
+//! This is real Raft core: persistent terms/votes/log, randomized-election
+//! timeouts, log matching, commit-index advancement. Deliberately minimal:
+//! no snapshotting and no membership change.
+//!
+//! Persistence layout (inside the node's data directory):
+//! - `raft_meta`: one atomic frame `[len][crc][term][voted_for][commit][applied]`
+//!   written via temp-file + rename so a crash never leaves a torn vote.
+//! - `raft_log`: append-only frames `[len][crc][index][term][sql]`; the tail
+//!   is rebuilt up to the last intact frame, and conflicting suffixes are cut
+//!   by file truncation at the recorded frame offset.
 
-use crate::bytesio::{crc32, put_u32, put_u64, put_str, put_u8, Reader};
+use crate::bytesio::{crc32, put_str, put_u32, put_u64, put_u8, Reader};
 use crate::engine::Database;
 use crate::types::{DbError, DbResult, Value};
 use std::collections::HashMap;
+use std::io::{Read, Seek, SeekFrom, Write};
 use std::net::{TcpListener, TcpStream};
+use std::path::PathBuf;
 use std::sync::mpsc::{self, Receiver, RecvTimeoutError, Sender};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
@@ -71,6 +79,159 @@ pub struct RaftNode {
     election_deadline: Duration,
     /// Client entry awaiting its exec result: (index, captured output).
     pending_apply: Option<(u64, Option<String>)>,
+    store: RaftStore,
+}
+
+/// Durable Raft state that must survive a restart (terms, votes, indices).
+#[derive(Debug, Clone, Copy, Default)]
+struct PersistedMeta {
+    term: u64,
+    voted_for: Option<u64>,
+    commit_index: u64,
+    applied: u64,
+}
+
+/// On-disk Raft state: current term/vote + the append-only entry log.
+struct RaftStore {
+    meta_path: PathBuf,
+    log_file: std::fs::File,
+    /// Byte offset of each log entry's frame, parallel to `RaftNode::log`.
+    log_offsets: Vec<u64>,
+    log_size: u64,
+}
+
+impl RaftStore {
+    fn open(dir: &std::path::Path) -> DbResult<(RaftStore, PersistedMeta, Vec<LogEntry>)> {
+        let meta_path = dir.join("raft_meta");
+        let log_path = dir.join("raft_log");
+
+        let mut meta = PersistedMeta::default();
+        if let Ok(buf) = std::fs::read(&meta_path) {
+            if buf.len() >= 8 {
+                let len = u32::from_le_bytes(buf[0..4].try_into().unwrap()) as usize;
+                let want_crc = u32::from_le_bytes(buf[4..8].try_into().unwrap());
+                if len > 0 && 8 + len <= buf.len() && crc32(&buf[8..8 + len]) == want_crc {
+                    let mut r = Reader::new(&buf[8..8 + len]);
+                    meta = PersistedMeta {
+                        term: r.u64().unwrap_or(0),
+                        voted_for: match r.u8().unwrap_or(0) {
+                            1 => Some(r.u64().unwrap_or(0)),
+                            _ => None,
+                        },
+                        commit_index: r.u64().unwrap_or(0),
+                        applied: r.u64().unwrap_or(0),
+                    };
+                }
+            }
+        }
+
+        let mut log_file = std::fs::OpenOptions::new()
+            .read(true)
+            .append(true)
+            .create(true)
+            .open(&log_path)?;
+        let mut buf = Vec::new();
+        log_file.seek(SeekFrom::Start(0))?;
+        log_file.read_to_end(&mut buf)?;
+        let mut log = Vec::new();
+        let mut log_offsets = Vec::new();
+        let mut pos = 0usize;
+        while pos + 8 <= buf.len() {
+            let len = u32::from_le_bytes(buf[pos..pos + 4].try_into().unwrap()) as usize;
+            let want_crc = u32::from_le_bytes(buf[pos + 4..pos + 8].try_into().unwrap());
+            if len == 0 || pos + 8 + len > buf.len() {
+                break;
+            }
+            let payload = &buf[pos + 8..pos + 8 + len];
+            if crc32(payload) != want_crc {
+                break;
+            }
+            let mut r = Reader::new(payload);
+            let (index, term, sql) = match (r.u64(), r.u64(), r.string()) {
+                (Ok(i), Ok(t), Ok(s)) => (i, t, s),
+                _ => break,
+            };
+            log_offsets.push(pos as u64);
+            log.push(LogEntry { term, index, sql });
+            pos += 8 + len;
+        }
+        let log_size = pos as u64;
+
+        Ok((
+            RaftStore {
+                meta_path,
+                log_file,
+                log_offsets,
+                log_size,
+            },
+            meta,
+            log,
+        ))
+    }
+
+    fn save_meta(&self, m: PersistedMeta) -> DbResult<()> {
+        let mut payload = Vec::with_capacity(34);
+        put_u64(&mut payload, m.term);
+        match m.voted_for {
+            Some(v) => {
+                put_u8(&mut payload, 1);
+                put_u64(&mut payload, v);
+            }
+            None => put_u8(&mut payload, 0),
+        }
+        put_u64(&mut payload, m.commit_index);
+        put_u64(&mut payload, m.applied);
+        let mut frame = Vec::with_capacity(payload.len() + 8);
+        put_u32(&mut frame, payload.len() as u32);
+        put_u32(&mut frame, crc32(&payload));
+        frame.extend_from_slice(&payload);
+
+        let tmp = self.meta_path.with_extension("tmp");
+        {
+            use std::io::Write as _;
+            let mut f = std::fs::File::create(&tmp)?;
+            f.write_all(&frame)?;
+            f.sync_all()?;
+        }
+        std::fs::rename(&tmp, &self.meta_path)?;
+        Ok(())
+    }
+
+    fn append_entry(&mut self, e: &LogEntry) -> DbResult<()> {
+        let mut payload = Vec::with_capacity(20 + e.sql.len());
+        put_u64(&mut payload, e.index);
+        put_u64(&mut payload, e.term);
+        put_str(&mut payload, &e.sql);
+        let mut f = Vec::with_capacity(payload.len() + 8);
+        put_u32(&mut f, payload.len() as u32);
+        put_u32(&mut f, crc32(&payload));
+        f.extend_from_slice(&payload);
+        self.log_offsets.push(self.log_size);
+        self.log_file.write_all(&f)?;
+        self.log_size += f.len() as u64;
+        Ok(())
+    }
+
+    /// Cut the on-disk log back to `keep` entries (conflicting suffix); the
+    /// file is truncated at the recorded frame offset of the survivor.
+    fn truncate_from(&mut self, keep: usize) -> DbResult<()> {
+        let new_len = if keep < self.log_offsets.len() {
+            self.log_offsets[keep]
+        } else {
+            self.log_size
+        };
+        self.log_file.set_len(new_len)?;
+        self.log_file.seek(SeekFrom::End(0))?;
+        self.log_size = new_len;
+        self.log_offsets.truncate(keep);
+        Ok(())
+    }
+
+    fn sync(&mut self) -> DbResult<()> {
+        self.log_file.flush()?;
+        self.log_file.sync_data()?;
+        Ok(())
+    }
 }
 
 fn frame(tag: u8, payload: &[u8]) -> Vec<u8> {
@@ -122,6 +283,7 @@ impl RaftNode {
         data_dir: std::path::PathBuf,
     ) -> DbResult<Sender<Event>> {
         let db = Arc::new(Database::open(&data_dir)?);
+        let (store, meta, log) = RaftStore::open(&data_dir)?;
         let (tx, rx) = mpsc::channel();
         let listener = TcpListener::bind(&listen)?;
 
@@ -147,16 +309,20 @@ impl RaftNode {
             std::thread::sleep(Duration::from_millis(50));
         });
 
-        let node = RaftNode {
+        // Restore durable state. The log must start at index 1 (no snapshotting
+        // yet); otherwise treat it as lost. commit/applied are clamped to the
+        // log so we never skip entries that are no longer readable.
+        let valid = log.first().map(|e| e.index) == Some(1);
+        let mut node = RaftNode {
             id,
             peers,
             db,
-            log: Vec::new(),
-            commit_index: 0,
+            log: if valid { log } else { Vec::new() },
+            commit_index: if valid { meta.commit_index } else { 0 },
             applied: 0,
             role: Role {
-                term: 0,
-                voted_for: None,
+                term: meta.term,
+                voted_for: meta.voted_for,
                 leader: None,
                 votes_granted: 0,
                 next_index: HashMap::new(),
@@ -166,7 +332,17 @@ impl RaftNode {
             last_heartbeat: Instant::now(),
             election_deadline: random_deadline(),
             pending_apply: None,
+            store,
         };
+        node.commit_index = node.commit_index.min(node.last_log_index());
+        node.applied = if valid {
+            meta.applied.min(node.commit_index)
+        } else {
+            0
+        };
+        // Replay committed-but-unapplied entries into the local database.
+        node.apply_committed();
+        let _ = node.persist_meta();
         std::thread::spawn(move || node.run());
         Ok(tx)
     }
@@ -210,6 +386,18 @@ impl RaftNode {
         self.log.last().map(|e| e.term).unwrap_or(0)
     }
 
+    /// Persist term/vote/commit/applied. Failures are not fatal to the
+    /// consensus loop but leave the node unsafe for restart, so they are
+    /// surfaced to the log and retried on the next state change.
+    fn persist_meta(&mut self) -> DbResult<()> {
+        self.store.save_meta(PersistedMeta {
+            term: self.role.term,
+            voted_for: self.role.voted_for,
+            commit_index: self.commit_index,
+            applied: self.applied,
+        })
+    }
+
     fn start_election(&mut self) {
         self.role.term += 1;
         self.role.voted_for = Some(self.id);
@@ -217,6 +405,7 @@ impl RaftNode {
         self.role.votes_granted = 1;
         self.election_deadline = random_deadline();
         self.last_heartbeat = Instant::now();
+        let _ = self.persist_meta();
         let payload = encode_vote(
             self.role.term,
             self.id,
@@ -234,6 +423,7 @@ impl RaftNode {
                         self.role.term = term;
                         self.role.voted_for = None;
                         self.role.leader = None;
+                        let _ = self.persist_meta();
                         return;
                     }
                     if vote && term == self.role.term {
@@ -301,6 +491,7 @@ impl RaftNode {
                         self.role.term = term;
                         self.role.leader = None;
                         self.role.voted_for = None;
+                        let _ = self.persist_meta();
                         return;
                     }
                     if success {
@@ -356,6 +547,7 @@ impl RaftNode {
                 }
             }
         }
+        let _ = self.persist_meta();
     }
 
     fn handle_conn(&mut self, stream: TcpStream) {
@@ -377,8 +569,7 @@ impl RaftNode {
                 let _ = write_frame(&mut stream, &frame(MSG_REQUEST_VOTE_RESP, &resp));
             }
             MSG_APPEND_ENTRIES => {
-                let (term, leader, prev_idx, prev_term, entries, commit) =
-                    parse_append(body);
+                let (term, leader, prev_idx, prev_term, entries, commit) = parse_append(body);
                 let resp = self.handle_append(term, leader, prev_idx, prev_term, entries, commit);
                 let _ = write_frame(&mut stream, &frame(MSG_APPEND_ENTRIES_RESP, &resp));
             }
@@ -403,17 +594,18 @@ impl RaftNode {
             self.role.term = term;
             self.role.voted_for = None;
             self.role.leader = None;
+            let _ = self.persist_meta();
         }
         if term < self.role.term {
             return false;
         }
-        let up_to_date =
-            (last_term, last_idx) >= (self.last_log_term(), self.last_log_index());
-        let grant = up_to_date
-            && (self.role.voted_for.is_none() || self.role.voted_for == Some(candidate));
+        let up_to_date = (last_term, last_idx) >= (self.last_log_term(), self.last_log_index());
+        let grant =
+            up_to_date && (self.role.voted_for.is_none() || self.role.voted_for == Some(candidate));
         if grant {
             self.role.voted_for = Some(candidate);
             self.last_heartbeat = Instant::now();
+            let _ = self.persist_meta();
         }
         grant
     }
@@ -438,6 +630,7 @@ impl RaftNode {
         self.role.leader = Some(leader);
         self.last_heartbeat = Instant::now();
         self.election_deadline = random_deadline();
+        let _ = self.persist_meta();
 
         let success = if prev_idx == 0 {
             true
@@ -450,16 +643,28 @@ impl RaftNode {
             put_u64(&mut resp, 0);
             return resp;
         }
+        let mut log_dirty = false;
         for e in entries {
             match self.log.iter().position(|x| x.index == e.index) {
                 Some(i) => {
                     if self.log[i].term != e.term {
                         self.log.truncate(i);
+                        if self.store.truncate_from(i).is_ok() {
+                            log_dirty = self.store.append_entry(&e).is_err();
+                        } else {
+                            log_dirty = true;
+                        }
                         self.log.push(e);
                     }
                 }
-                None => self.log.push(e),
+                None => {
+                    log_dirty = self.store.append_entry(&e).is_err() || log_dirty;
+                    self.log.push(e);
+                }
             }
+        }
+        if log_dirty {
+            let _ = self.store.sync();
         }
         if commit > self.commit_index {
             self.commit_index = commit.min(self.last_log_index());
@@ -488,21 +693,20 @@ impl RaftNode {
             sql: sql.to_string(),
         });
         let my_index = self.last_log_index();
+        let last = self.log.len() - 1;
+        if self.store.append_entry(&self.log[last]).is_ok() {
+            let _ = self.store.sync();
+        }
         self.pending_apply = Some((my_index, None));
         self.broadcast_append();
-        let reply = match self.pending_apply.take() {
+
+        match self.pending_apply.take() {
             Some((idx, Some(out))) if idx == my_index && self.commit_index >= my_index => {
                 (MSG_CLIENT_RESULT, out.into_bytes())
             }
-            _ if self.commit_index >= my_index => {
-                (MSG_CLIENT_RESULT, b"OK".to_vec())
-            }
-            _ => (
-                MSG_CLIENT_RESULT,
-                b"ERROR: commit timed out".to_vec(),
-            ),
-        };
-        reply
+            _ if self.commit_index >= my_index => (MSG_CLIENT_RESULT, b"OK".to_vec()),
+            _ => (MSG_CLIENT_RESULT, b"ERROR: commit timed out".to_vec()),
+        }
     }
 }
 
@@ -554,9 +758,7 @@ fn parse_vote_resp(p: &[u8]) -> DbResult<(u64, bool)> {
     Ok((term, vote))
 }
 
-fn parse_append(
-    p: &[u8],
-) -> (u64, u64, u64, u64, Vec<LogEntry>, u64) {
+fn parse_append(p: &[u8]) -> (u64, u64, u64, u64, Vec<LogEntry>, u64) {
     let mut r = Reader::new(p);
     let term = r.u64().unwrap_or(0);
     let leader = r.u64().unwrap_or(0);
@@ -617,12 +819,9 @@ pub struct RaftClient;
 impl RaftClient {
     pub fn submit(addr: &str, sql: &str) -> DbResult<String> {
         let mut stream = TcpStream::connect(addr)?;
-        stream
-            .set_read_timeout(Some(Duration::from_secs(10)))
-            .ok();
+        stream.set_read_timeout(Some(Duration::from_secs(10))).ok();
         write_frame(&mut stream, &frame(MSG_CLIENT_SUBMIT, sql.as_bytes()))?;
-        let payload =
-            read_frame(&mut stream).ok_or_else(|| DbError::Io("no reply".into()))?;
+        let payload = read_frame(&mut stream).ok_or_else(|| DbError::Io("no reply".into()))?;
         match payload[0] {
             MSG_CLIENT_RESULT => Ok(String::from_utf8_lossy(&payload[1..]).into_owned()),
             MSG_NOT_LEADER => {

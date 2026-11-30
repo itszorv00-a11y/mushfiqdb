@@ -178,6 +178,9 @@ fn insert_rec(
             let pos = leaf.entries.partition_point(|(k, _)| k.as_slice() < key);
             if pos < leaf.entries.len() && leaf.entries[pos].0 == key {
                 leaf.entries[pos].1 = value.to_vec();
+                if let Some(right) = try_split_leaf(pager, page, &mut leaf)? {
+                    return Ok(Some(right));
+                }
                 write_node(pager, page, &Node::Leaf(leaf))?;
                 return Ok(None);
             }
@@ -191,7 +194,9 @@ fn insert_rec(
         Node::Internal(mut node) => {
             let child = node_child(&node, key);
             if let Some((sep, right_page)) = insert_rec(pager, child, key, value)? {
-                let pos = node.keys.partition_point(|k| k.as_slice() <= sep.as_slice());
+                let pos = node
+                    .keys
+                    .partition_point(|k| k.as_slice() <= sep.as_slice());
                 node.keys.insert(pos, sep);
                 node.children.insert(pos + 1, right_page);
                 if let Some((up_sep, up_right)) = try_split_internal(pager, page, &node)? {
@@ -336,7 +341,9 @@ pub fn scan(
         let node = read_node(pager, page)?;
         let leaf = match node {
             Node::Leaf(l) => l,
-            Node::Internal(_) => return Err(DbError::Corrupt("leaf chain hit internal node".into())),
+            Node::Internal(_) => {
+                return Err(DbError::Corrupt("leaf chain hit internal node".into()))
+            }
         };
         for (k, v) in &leaf.entries {
             if let Some(s) = start {

@@ -1,6 +1,6 @@
 //! Values, column types, rows, and the database error type.
 
-use crate::bytesio::{put_u8, put_bytes, put_f64, put_i64, put_str, put_u16, Reader};
+use crate::bytesio::{put_bytes, put_f64, put_i64, put_str, put_u16, put_u8, Reader};
 use std::fmt;
 
 #[derive(Debug, Clone, PartialEq)]
@@ -21,7 +21,9 @@ impl fmt::Display for DbError {
             DbError::Parse(m) => write!(f, "parse error: {}", m),
             DbError::Bind(m) => write!(f, "bind error: {}", m),
             DbError::Exec(m) => write!(f, "exec error: {}", m),
-            DbError::WriteConflict => write!(f, "write conflict: row modified by a newer transaction"),
+            DbError::WriteConflict => {
+                write!(f, "write conflict: row modified by a newer transaction")
+            }
             DbError::RowTooLarge => write!(f, "row too large for a single page"),
             DbError::Corrupt(m) => write!(f, "corruption: {}", m),
             DbError::Io(m) => write!(f, "io error: {}", m),
@@ -174,7 +176,9 @@ pub fn decode_key(bytes: &[u8]) -> DbResult<Value> {
             let raw = i64::from_be_bytes(bytes[1..9].try_into().unwrap());
             Ok(Value::Int(raw ^ i64::MIN))
         }
-        3 => Ok(Value::Text(String::from_utf8_lossy(&bytes[1..]).into_owned())),
+        3 => Ok(Value::Text(
+            String::from_utf8_lossy(&bytes[1..]).into_owned(),
+        )),
         t => Err(DbError::Corrupt(format!("unknown key tag {}", t))),
     }
 }

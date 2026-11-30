@@ -53,35 +53,24 @@ pub fn encode_versions(versions: &[Version]) -> Vec<u8> {
 }
 
 /// Read the version visible at `snapshot_ts`.
-pub fn visible_version<'a>(
-    versions: &'a [Version],
-    snapshot_ts: u64,
-) -> Option<&'a Version> {
+pub fn visible_version(versions: &[Version], snapshot_ts: u64) -> Option<&Version> {
     versions.iter().find(|v| v.commit_ts <= snapshot_ts)
 }
 
 /// Prepend a new version, dropping one it replaces, and garbage-collect
 /// versions no live snapshot can see. Keeps the newest version at or below
 /// `snapshot_floor` so long-running readers still resolve their snapshot.
-pub fn apply_version(
-    versions: &mut Vec<Version>,
-    new: Version,
-    snapshot_floor: u64,
-) {
+pub fn apply_version(versions: &mut Vec<Version>, new: Version, snapshot_floor: u64) {
     if versions.first().map(|v| v.commit_ts) == Some(new.commit_ts) {
         versions[0] = new;
     } else {
         versions.insert(0, new);
     }
     // Find the newest version <= snapshot_floor.
-    let mut anchor = None;
-    for i in 0..versions.len() {
-        if versions[i].commit_ts <= snapshot_floor {
-            anchor = Some(i);
-            break;
-        }
-    }
-    let anchor = anchor.unwrap_or(versions.len().saturating_sub(1));
+    let anchor = versions
+        .iter()
+        .position(|v| v.commit_ts <= snapshot_floor)
+        .unwrap_or(versions.len().saturating_sub(1));
     let mut kept: Vec<Version> = Vec::new();
     for (i, v) in versions.iter().enumerate() {
         let is_anchor = i == anchor;

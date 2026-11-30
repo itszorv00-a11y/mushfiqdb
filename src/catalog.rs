@@ -70,9 +70,9 @@ impl Catalog {
             let parts: Vec<&str> = line.split_whitespace().collect();
             match parts.as_slice() {
                 ["last_commit_ts", ts] => {
-                    cat.last_commit_ts = ts.parse().map_err(|_| {
-                        DbError::Corrupt("bad last_commit_ts in catalog".into())
-                    })?;
+                    cat.last_commit_ts = ts
+                        .parse()
+                        .map_err(|_| DbError::Corrupt("bad last_commit_ts in catalog".into()))?;
                 }
                 ["next_table_id", id] => {
                     cat.next_table_id = id
@@ -81,9 +81,9 @@ impl Catalog {
                 }
                 ["table", id, name, root, _ncols] => {
                     current = Some(TableMeta {
-                        id: id.parse().map_err(|_| {
-                            DbError::Corrupt("bad table id".into())
-                        })?,
+                        id: id
+                            .parse()
+                            .map_err(|_| DbError::Corrupt("bad table id".into()))?,
                         name: name.to_string(),
                         root: root
                             .parse()
@@ -133,7 +133,12 @@ impl Catalog {
                 t.columns.len()
             ));
             for c in &t.columns {
-                out.push_str(&format!("col {} {} {}\n", c.name, c.ty.name(), c.primary as u8));
+                out.push_str(&format!(
+                    "col {} {} {}\n",
+                    c.name,
+                    c.ty.name(),
+                    c.primary as u8
+                ));
             }
             out.push_str("end\n");
         }
