@@ -205,6 +205,13 @@ impl Database {
             } => exec_update(inner, &table, sets, selection),
             Stmt::Delete { table, selection } => exec_delete(inner, &table, selection),
             Stmt::Pragma { name, value } => exec_pragma(inner, &name, &value),
+            Stmt::CreateIndex {
+                name,
+                table,
+                column,
+            } => create_index(inner, name, table, column),
+            Stmt::DropIndex { name } => drop_index(inner, name),
+            Stmt::ShowCommitTs => show_commit_ts(inner),
         }
     }
 }
@@ -275,6 +282,7 @@ fn create_table(
                 primary: c.primary,
             })
             .collect(),
+        indexes: Vec::new(),
     };
     inner.cat.next_table_id += 1;
     inner.cat.tables.push(meta);
@@ -286,6 +294,9 @@ fn drop_table(inner: &mut Inner, name: String) -> DbResult<QueryResult> {
     let idx = table_idx(inner, &name)?;
     let meta = inner.cat.tables[idx].clone();
     btree::drop_tree(&mut inner.pager, meta.root)?;
+    for i in &meta.indexes {
+        btree::drop_tree(&mut inner.pager, i.root)?;
+    }
     inner.cat.tables.remove(idx);
     inner.checkpoint()?;
     if let Some(tx) = inner.tx.as_mut() {
@@ -293,6 +304,74 @@ fn drop_table(inner: &mut Inner, name: String) -> DbResult<QueryResult> {
         tx.order.retain(|(tid, _)| *tid != meta.id);
     }
     Ok(QueryResult::status("OK"))
+}
+
+fn create_index(
+    inner: &mut Inner,
+    name: String,
+    table: String,
+    column: String,
+) -> DbResult<QueryResult> {
+    let tidx = table_idx(inner, &table)?;
+    for t in &inner.cat.tables {
+        if t.index_by_name(&name).is_some() {
+            return Err(DbError::Bind(format!("index '{}' already exists", name)));
+        }
+    }
+    let icol = inner.cat.tables[tidx].col_index(&column).ok_or_else(|| {
+        DbError::Bind(format!("no such column '{}' in table '{}'", column, table))
+    })?;
+    let ty = inner.cat.tables[tidx].columns[icol].ty;
+    if !matches!(ty, crate::types::Type::Int | crate::types::Type::Text) {
+        return Err(DbError::Bind(format!(
+            "column '{}' cannot be indexed (only INT/TEXT)",
+            column
+        )));
+    }
+
+    let snapshot = inner.cat.last_commit_ts;
+    let meta = inner.cat.tables[tidx].clone();
+    let iroot = btree::create_empty_root(&mut inner.pager)?;
+    let entries = btree::scan(&mut inner.pager, meta.root, None)?;
+    for (k, raw) in entries {
+        let versions = mvcc::decode_versions(&raw)?;
+        if let Some(v) = mvcc::visible_version(&versions, snapshot) {
+            if !v.tombstone {
+                let row = decode_row(&v.payload)?;
+                index_add(&mut inner.pager, iroot, &row[icol], &k)?;
+            }
+        }
+    }
+    inner.cat.tables[tidx]
+        .indexes
+        .push(crate::catalog::IndexMeta {
+            name,
+            column,
+            root: iroot,
+        });
+    inner.checkpoint()?;
+    Ok(QueryResult::status("OK"))
+}
+
+fn drop_index(inner: &mut Inner, name: String) -> DbResult<QueryResult> {
+    for t in &mut inner.cat.tables {
+        if let Some(ii) = t.index_by_name(&name) {
+            let root = t.indexes[ii].root;
+            btree::drop_tree(&mut inner.pager, root)?;
+            t.indexes.remove(ii);
+            inner.checkpoint()?;
+            return Ok(QueryResult::status("OK"));
+        }
+    }
+    Err(DbError::Bind(format!("no such index '{}'", name)))
+}
+
+fn show_commit_ts(inner: &Inner) -> DbResult<QueryResult> {
+    Ok(QueryResult {
+        headers: vec!["commit_ts".into()],
+        rows: vec![vec![Value::Int(inner.cat.last_commit_ts as i64)]],
+        rows_affected: 0,
+    })
 }
 
 fn show_tables(inner: &Inner) -> DbResult<QueryResult> {
@@ -434,6 +513,26 @@ fn build_scan_plan(
                 conjuncts.remove(pos);
                 base = Some(Plan::IndexScan { table: tidx, key });
             }
+            if base.is_none() {
+                for (ii, im) in meta.indexes.iter().enumerate() {
+                    let Some(cpos) = meta.col_index(&im.column) else {
+                        continue;
+                    };
+                    if let Some((pos, key)) = ExprAst::find_col_eq_pos(&conjuncts, schema, cpos) {
+                        let ty = meta.columns[cpos].ty;
+                        let Ok(coerced) = coerce(key.clone(), ty) else {
+                            continue;
+                        };
+                        conjuncts.remove(pos);
+                        base = Some(Plan::IndexProbe {
+                            table: tidx,
+                            index: ii,
+                            key: coerced,
+                        });
+                        break;
+                    }
+                }
+            }
             let base = base.unwrap_or(Plan::SeqScan { table: tidx });
             match ExprAst::and_all(conjuncts) {
                 Some(rest) => Plan::Filter {
@@ -481,12 +580,28 @@ fn bind_col(table: Option<&str>, name: &str) -> DbError {
 }
 
 fn exec_select(inner: &mut Inner, stmt: SelectStmt) -> DbResult<QueryResult> {
-    let snapshot = inner
-        .tx
-        .as_ref()
-        .map(|t| t.begin_ts)
-        .unwrap_or(inner.cat.last_commit_ts);
-    let tx = inner.tx.as_ref();
+    let snapshot = match stmt.as_of {
+        Some(ts) => {
+            if ts > inner.cat.last_commit_ts {
+                return Err(DbError::Bind(format!(
+                    "AS OF {} is in the future (last commit ts = {})",
+                    ts, inner.cat.last_commit_ts
+                )));
+            }
+            ts
+        }
+        None => inner
+            .tx
+            .as_ref()
+            .map(|t| t.begin_ts)
+            .unwrap_or(inner.cat.last_commit_ts),
+    };
+    // Time-travel reads see only committed history, not the tx write set.
+    let tx = if stmt.as_of.is_some() {
+        None
+    } else {
+        inner.tx.as_ref()
+    };
 
     let (left, right) = resolve_from(inner, &stmt.from)?;
     let mut schema = left.schema.clone();
@@ -1003,6 +1118,7 @@ pub fn apply_put(
         Some(raw) => mvcc::decode_versions(&raw)?,
         None => Vec::new(),
     };
+    let old = versions.first().cloned();
     mvcc::apply_version(
         &mut versions,
         Version {
@@ -1012,6 +1128,20 @@ pub fn apply_put(
         },
         snapshot_floor,
     );
+    let new_row = decode_row(row_payload)?;
+    for ii in 0..cat.tables[tidx].indexes.len() {
+        let (icol, iroot) = index_of(cat, tidx, ii);
+        if icol >= new_row.len() {
+            continue;
+        }
+        let old_val = old
+            .as_ref()
+            .filter(|v| !v.tombstone)
+            .and_then(|v| decode_row(&v.payload).ok())
+            .map(|r| r[icol].clone());
+        index_remove(pager, iroot, old_val.as_ref(), key)?;
+        index_add(pager, iroot, &new_row[icol], key)?;
+    }
     let new_root = btree::insert(pager, root, key, &mvcc::encode_versions(&versions))?;
     cat.tables[tidx].root = new_root;
     Ok(())
@@ -1034,6 +1164,7 @@ pub fn apply_del(
         Some(raw) => mvcc::decode_versions(&raw)?,
         None => Vec::new(),
     };
+    let old = versions.first().cloned();
     mvcc::apply_version(
         &mut versions,
         Version {
@@ -1043,8 +1174,60 @@ pub fn apply_del(
         },
         snapshot_floor,
     );
+    let old_val = old
+        .as_ref()
+        .filter(|v| !v.tombstone)
+        .and_then(|v| decode_row(&v.payload).ok());
+    for ii in 0..cat.tables[tidx].indexes.len() {
+        let (icol, iroot) = index_of(cat, tidx, ii);
+        if let Some(r) = &old_val {
+            if icol < r.len() {
+                index_remove(pager, iroot, Some(&r[icol]), key)?;
+            }
+        }
+    }
     let new_root = btree::insert(pager, root, key, &mvcc::encode_versions(&versions))?;
     cat.tables[tidx].root = new_root;
+    Ok(())
+}
+
+/// (column position, index root) for the `ii`th index of table `tidx`.
+fn index_of(cat: &Catalog, tidx: usize, ii: usize) -> (usize, u32) {
+    let t = &cat.tables[tidx];
+    let icol = t.col_index(&t.indexes[ii].column).unwrap_or(usize::MAX);
+    (icol, t.indexes[ii].root)
+}
+
+/// Composite index key: delimited(indexed value) ++ canonical primary key.
+fn index_key(col_val: &Value, row_key: &[u8]) -> DbResult<Vec<u8>> {
+    let mut k = col_val.encode_key_delimited()?;
+    k.extend_from_slice(row_key);
+    Ok(k)
+}
+
+fn index_add(pager: &mut Pager, iroot: u32, col_val: &Value, row_key: &[u8]) -> DbResult<()> {
+    if matches!(col_val, Value::Null) {
+        return Ok(());
+    }
+    let k = index_key(col_val, row_key)?;
+    btree::insert(pager, iroot, &k, b"")?;
+    Ok(())
+}
+
+fn index_remove(
+    pager: &mut Pager,
+    iroot: u32,
+    col_val: Option<&Value>,
+    row_key: &[u8],
+) -> DbResult<()> {
+    let Some(col_val) = col_val else {
+        return Ok(());
+    };
+    if matches!(col_val, Value::Null) {
+        return Ok(());
+    }
+    let k = index_key(col_val, row_key)?;
+    btree::delete(pager, iroot, &k)?;
     Ok(())
 }
 
