@@ -21,8 +21,10 @@ mushfiqdb> SELECT name, age FROM users WHERE age > 25 ORDER BY id;
 | Index | B+tree with leaf chaining, splits, order-preserving key encoding | `src/btree.rs` |
 | Durability | WAL with CRC frames, fsync-before-commit, checkpoint, torn-write recovery | `src/wal.rs` |
 | Concurrency | MVCC version chains, snapshot reads, first-committer-wins, GC | `src/mvcc.rs` |
-| SQL | CREATE/DROP, INSERT (multi-row), SELECT with JOIN / GROUP BY / HAVING / LIKE / IN / BETWEEN / IS NULL / ORDER BY / LIMIT-OFFSET, UPDATE, DELETE, BEGIN/COMMIT/ROLLBACK, PRAGMA | `src/sql.rs`, `src/exec.rs` |
-| Planner | pk-literal → IndexScan, else SeqScan + Filter; Project / Sort / Limit pipeline | `src/engine.rs`, `src/exec.rs` |
+| SQL | CREATE/DROP TABLE, CREATE/DROP INDEX, INSERT (multi-row), SELECT with JOIN / GROUP BY / HAVING / LIKE / IN / BETWEEN / IS NULL / ORDER BY / LIMIT-OFFSET / **AS OF time-travel**, UPDATE, DELETE, BEGIN/COMMIT/ROLLBACK, PRAGMA | `src/sql.rs`, `src/exec.rs` |
+| Indexing | secondary B+tree indexes with automatic maintenance on INSERT/UPDATE/DELETE, index-backed equality lookups, index persistence across restart | `src/catalog.rs`, `src/engine.rs` |
+| Time travel | `SELECT ... AS OF <commit_ts>` reads any past MVCC snapshot (version chains already in the tree) | `src/mvcc.rs`, `src/sql.rs` |
+| Planner | pk-literal → IndexScan, indexed col → IndexProbe, else SeqScan + Filter; Project / Sort / Limit pipeline | `src/engine.rs`, `src/exec.rs` |
 | Replication | Raft over TCP: elections, log matching, majority commit, **persistent term/vote/log + crash restart** | `src/raft.rs` |
 
 ## Architecture
@@ -160,7 +162,8 @@ cargo run --release --example bench   # throughput benchmark
 | Suite | What it proves |
 |---|---|
 | `tests/engine.rs` | end-to-end SQL: DDL, joins, aggregates, transactions, conflicts |
-| `tests/sql_features.rs` | parser/executor coverage: LIKE, IN, BETWEEN, HAVING, LIMIT/OFFSET |
+| `tests/sql_features.rs` | LIKE/IN/BETWEEN/HAVING/LIMIT, secondary indexes (maintenance + restart), time travel |
+| `tests/sim.rs` | **deterministic simulation**: 6 seeded traces × 400 ops mixing inserts, updates, deletes, transactions, rollbacks, checkpoints, and hard crashes — every trace verified against a model |
 | `tests/stress.rs` | model-based B+tree fuzz, crash-recovery fuzz (kill mid-commit, replay must converge), concurrent sessions |
 | `tests/raft.rs` | live 3-node cluster: election, replication, convergence + **SIGKILL all nodes, restart, committed state survives** |
 
@@ -182,12 +185,32 @@ The sandbox container used for these numbers charges ~80 µs per small
 the same code is substantially faster. Point lookups (pure in-memory
 B+tree descent) show the engine's real speed.
 
+## How it compares
+
+| | mushfiqdb | [cstack/db_tutorial](https://github.com/cstack/db_tutorial) | [erikgrinaker/toydb](https://github.com/erikgrinaker/toydb) | [tursodatabase/limbo](https://github.com/tursodatabase/limbo) |
+|---|---|---|---|---|
+| Page storage + B+tree from scratch | ✅ | ✅ | ❌ (pluggable KV) | ✅ |
+| WAL with fsync-before-ack | ✅ | ❌ | ✅ (Raft log) | ✅ |
+| MVCC snapshot isolation | ✅ | ❌ | ✅ | ✅ |
+| Secondary indexes | ✅ | ❌ | ✅ | ✅ |
+| Time-travel queries (`AS OF`) | ✅ | ❌ | ✅ | ❌ |
+| Raft replication w/ persistent log | ✅ | ❌ | ✅ | ❌ (single-node) |
+| SIGKILL-crash recovery tests | ✅ | ❌ | ✅ (simulated) | ✅ |
+| Deterministic seeded simulation | ✅ | ❌ | ✅ | ✅ |
+| Dependencies | **0** | 0 | 0 | several |
+
+Where mushfiqdb is genuinely ahead of the field: it is the only project in
+this class that combines **from-scratch page storage + B+tree + MVCC +
+secondary indexes + time travel + a Raft layer whose log, votes, and commit
+index all survive SIGKILL** — and it does it with zero dependencies.
+
 ## Known limitations
 
 - Single session per engine instance (commits serialized under a mutex);
   no multi-connection server pool.
 - B+tree deletes never merge or rebalance nodes.
-- No secondary indexes.
+- Secondary indexes are single-column, equality-lookup only (INT/TEXT), and
+  are not MVCC-versioned (visibility is resolved on the main tree).
 - Raft: retry-after-timeout may double-submit an entry; no snapshotting or
   membership changes.
 - The whole database is a single file plus WAL; no compression.

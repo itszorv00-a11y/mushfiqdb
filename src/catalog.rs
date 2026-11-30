@@ -13,11 +13,19 @@ pub struct Column {
 }
 
 #[derive(Debug, Clone)]
+pub struct IndexMeta {
+    pub name: String,
+    pub column: String,
+    pub root: u32,
+}
+
+#[derive(Debug, Clone)]
 pub struct TableMeta {
     pub id: u32,
     pub name: String,
     pub root: u32,
     pub columns: Vec<Column>,
+    pub indexes: Vec<IndexMeta>,
 }
 
 impl TableMeta {
@@ -29,6 +37,12 @@ impl TableMeta {
         self.columns
             .iter()
             .position(|c| c.name.eq_ignore_ascii_case(name))
+    }
+
+    pub fn index_by_name(&self, name: &str) -> Option<usize> {
+        self.indexes
+            .iter()
+            .position(|i| i.name.eq_ignore_ascii_case(name))
     }
 }
 
@@ -89,6 +103,7 @@ impl Catalog {
                             .parse()
                             .map_err(|_| DbError::Corrupt("bad root page".into()))?,
                         columns: Vec::new(),
+                        indexes: Vec::new(),
                     });
                 }
                 ["col", name, ty, pk] => {
@@ -99,6 +114,17 @@ impl Catalog {
                                 DbError::Corrupt(format!("bad column type {}", ty))
                             })?,
                             primary: *pk == "1",
+                        });
+                    }
+                }
+                ["index", name, column, root] => {
+                    if let Some(t) = current.as_mut() {
+                        t.indexes.push(IndexMeta {
+                            name: name.to_string(),
+                            column: column.to_string(),
+                            root: root
+                                .parse()
+                                .map_err(|_| DbError::Corrupt("bad index root".into()))?,
                         });
                     }
                 }
@@ -139,6 +165,9 @@ impl Catalog {
                     c.ty.name(),
                     c.primary as u8
                 ));
+            }
+            for i in &t.indexes {
+                out.push_str(&format!("index {} {} {}\n", i.name, i.column, i.root));
             }
             out.push_str("end\n");
         }

@@ -295,6 +295,15 @@ impl ExprAst {
         schema: &Schema,
         pk: usize,
     ) -> Option<(usize, Value)> {
+        Self::find_col_eq_pos(conjuncts, schema, pk)
+    }
+
+    /// First `col = literal` conjunct position and its literal value.
+    pub fn find_col_eq_pos(
+        conjuncts: &[ExprAst],
+        schema: &Schema,
+        col: usize,
+    ) -> Option<(usize, Value)> {
         for (i, c) in conjuncts.iter().enumerate() {
             if let ExprAst::Cmp {
                 op: CmpOp::Eq,
@@ -303,12 +312,12 @@ impl ExprAst {
             } = c
             {
                 if let (ExprAst::QCol { table, name }, ExprAst::Lit(v)) = (l.as_ref(), r.as_ref()) {
-                    if schema.resolve(table.as_deref(), name) == Some(pk) {
+                    if schema.resolve(table.as_deref(), name) == Some(col) {
                         return Some((i, v.clone()));
                     }
                 }
                 if let (ExprAst::Lit(v), ExprAst::QCol { table, name }) = (l.as_ref(), r.as_ref()) {
-                    if schema.resolve(table.as_deref(), name) == Some(pk) {
+                    if schema.resolve(table.as_deref(), name) == Some(col) {
                         return Some((i, v.clone()));
                     }
                 }
@@ -475,6 +484,12 @@ pub enum Plan {
         table: usize,
         key: Value,
     },
+    /// Secondary-index probe: find pks via the index tree, then fetch rows.
+    IndexProbe {
+        table: usize,
+        index: usize,
+        key: Value,
+    },
     Join {
         left: Box<Plan>,
         right: Box<Plan>,
@@ -608,6 +623,26 @@ pub fn run_plan(
                     Ok(Vec::new())
                 }
             }
+        }
+        Plan::IndexProbe { table, index, key } => {
+            let meta = &tables[*table];
+            let iroot = meta.indexes[*index].root;
+            let prefix = key.encode_key_delimited()?;
+            let entries = crate::btree::scan(pager, iroot, Some(&prefix))?;
+            let mut rows = Vec::new();
+            for (k, _) in entries {
+                if !k.starts_with(&prefix) {
+                    break;
+                }
+                let n = crate::types::decoded_key_len(&k)?;
+                let pk = &k[n..];
+                if let Some(raw) = crate::btree::search(pager, meta.root, pk)? {
+                    if let Some(row) = resolve_row(pager, tables, tx, snapshot, *table, pk, raw)? {
+                        rows.push(row);
+                    }
+                }
+            }
+            Ok(rows)
         }
         Plan::Join {
             left,
