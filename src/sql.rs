@@ -1,7 +1,8 @@
 //! Hand-written SQL front-end: lexer and recursive-descent parser for the
-//! supported subset (DDL, INSERT/SELECT/UPDATE/DELETE, transactions).
+//! supported subset (DDL, INSERT/SELECT/UPDATE/DELETE, transactions,
+//! JOIN, GROUP BY/HAVING, aggregates, LIKE/IN/BETWEEN/IS NULL).
 
-use crate::exec::{ArithOp, CmpOp, ExprAst};
+use crate::exec::{AggFunc, ArithOp, CmpOp, ExprAst};
 use crate::types::{DbError, DbResult, Type, Value};
 
 #[derive(Debug, Clone, PartialEq)]
@@ -38,13 +39,15 @@ fn lex(sql: &str) -> DbResult<Vec<Tok>> {
             }
             let text: String = b[start..i].iter().collect();
             if text.contains('.') {
-                toks.push(Tok::Num(text.parse().map_err(|_| {
-                    DbError::Parse(format!("bad number '{}'", text))
-                })?));
+                toks.push(Tok::Num(
+                    text.parse()
+                        .map_err(|_| DbError::Parse(format!("bad number '{}'", text)))?,
+                ));
             } else {
-                toks.push(Tok::Int(text.parse().map_err(|_| {
-                    DbError::Parse(format!("bad integer '{}'", text))
-                })?));
+                toks.push(Tok::Int(
+                    text.parse()
+                        .map_err(|_| DbError::Parse(format!("bad integer '{}'", text)))?,
+                ));
             }
             continue;
         }
@@ -105,6 +108,46 @@ pub struct ColDef {
 }
 
 #[derive(Debug, Clone)]
+pub enum SelectItem {
+    Star,
+    Expr {
+        expr: ExprAst,
+        label: Option<String>,
+    },
+}
+
+#[derive(Debug, Clone)]
+pub struct JoinSpec {
+    pub name: String,
+    pub alias: Option<String>,
+    pub on: ExprAst,
+}
+
+#[derive(Debug, Clone)]
+pub enum FromClause {
+    Table {
+        name: String,
+        alias: Option<String>,
+    },
+    Join {
+        left: Box<FromClause>,
+        join: Box<JoinSpec>,
+    },
+}
+
+#[derive(Debug, Clone)]
+pub struct SelectStmt {
+    pub items: Vec<SelectItem>,
+    pub from: FromClause,
+    pub selection: Option<ExprAst>,
+    pub group_by: Vec<ExprAst>,
+    pub having: Option<ExprAst>,
+    pub order: Vec<(ExprAst, bool)>,
+    pub limit: Option<u64>,
+    pub offset: Option<u64>,
+}
+
+#[derive(Debug, Clone)]
 pub enum Stmt {
     CreateTable {
         name: String,
@@ -118,14 +161,7 @@ pub enum Stmt {
         table: String,
         values: Vec<Vec<Value>>,
     },
-    Select {
-        table: String,
-        columns: Vec<String>,
-        star: bool,
-        selection: Option<ExprAst>,
-        order: Option<(String, bool)>,
-        limit: Option<u64>,
-    },
+    Select(SelectStmt),
     Update {
         table: String,
         sets: Vec<(String, ExprAst)>,
@@ -139,10 +175,17 @@ pub enum Stmt {
     Commit,
     Rollback,
     ShowTables,
+    Pragma {
+        name: String,
+        value: String,
+    },
 }
 
 pub fn parse_statements(sql: &str) -> DbResult<Vec<Stmt>> {
-    let mut p = Parser { toks: lex(sql)?, pos: 0 };
+    let mut p = Parser {
+        toks: lex(sql)?,
+        pos: 0,
+    };
     let mut out = Vec::new();
     loop {
         p.skip_semis();
@@ -153,6 +196,75 @@ pub fn parse_statements(sql: &str) -> DbResult<Vec<Stmt>> {
         p.skip_semis();
     }
     Ok(out)
+}
+
+/// Human-readable label for a select item, used for result headers.
+pub fn expr_label(e: &ExprAst) -> String {
+    match e {
+        ExprAst::QCol {
+            table: Some(t),
+            name,
+        } => format!("{}.{}", t, name),
+        ExprAst::QCol { table: None, name } => name.clone(),
+        ExprAst::Lit(v) => format!("{:?}", v),
+        ExprAst::AggCall { func, arg } => match arg {
+            None => format!("{}(*)", func.name()),
+            Some(a) => format!("{}({})", func.name(), expr_label(a)),
+        },
+        ExprAst::Cmp { op, l, r } => {
+            let s = match op {
+                CmpOp::Eq => "=",
+                CmpOp::Ne => "!=",
+                CmpOp::Lt => "<",
+                CmpOp::Le => "<=",
+                CmpOp::Gt => ">",
+                CmpOp::Ge => ">=",
+            };
+            format!("{} {} {}", expr_label(l), s, expr_label(r))
+        }
+        ExprAst::Arith { op, l, r } => {
+            let s = match op {
+                ArithOp::Add => "+",
+                ArithOp::Sub => "-",
+                ArithOp::Mul => "*",
+                ArithOp::Div => "/",
+            };
+            format!("{} {} {}", expr_label(l), s, expr_label(r))
+        }
+        ExprAst::And(l, r) => format!("{} AND {}", expr_label(l), expr_label(r)),
+        ExprAst::Or(l, r) => format!("{} OR {}", expr_label(l), expr_label(r)),
+        ExprAst::Not(e) => format!("NOT {}", expr_label(e)),
+        ExprAst::IsNull { e, negated } => {
+            if *negated {
+                format!("{} IS NOT NULL", expr_label(e))
+            } else {
+                format!("{} IS NULL", expr_label(e))
+            }
+        }
+        ExprAst::Like {
+            e,
+            pattern,
+            negated,
+        } => {
+            let n = if *negated { "NOT " } else { "" };
+            format!("{} {}LIKE '{}'", expr_label(e), n, pattern)
+        }
+        ExprAst::Between { e, lo, hi, negated } => {
+            let n = if *negated { "NOT " } else { "" };
+            format!(
+                "{} {}BETWEEN {} AND {}",
+                expr_label(e),
+                n,
+                expr_label(lo),
+                expr_label(hi)
+            )
+        }
+        ExprAst::InList { e, vals, negated } => {
+            let n = if *negated { "NOT " } else { "" };
+            let list: Vec<String> = vals.iter().map(|v| format!("{:?}", v)).collect();
+            format!("{} {}IN ({})", expr_label(e), n, list.join(", "))
+        }
+    }
 }
 
 struct Parser {
@@ -200,7 +312,11 @@ impl Parser {
             self.pos += 1;
             Ok(())
         } else {
-            Err(DbError::Parse(format!("expected '{}' near {:?}", s, self.peek())))
+            Err(DbError::Parse(format!(
+                "expected '{}' near {:?}",
+                s,
+                self.peek()
+            )))
         }
     }
 
@@ -231,7 +347,7 @@ impl Parser {
             return self.insert();
         }
         if self.kw("SELECT") {
-            return self.select();
+            return Ok(Stmt::Select(self.select()?));
         }
         if self.kw("UPDATE") {
             return self.update();
@@ -261,6 +377,20 @@ impl Parser {
             self.expect_kw("TABLES")?;
             return Ok(Stmt::ShowTables);
         }
+        if self.kw("PRAGMA") {
+            self.next();
+            let name = self.ident()?;
+            let mut value = String::new();
+            if matches!(self.peek(), Tok::Sym(s) if s == "=") {
+                self.next();
+                match self.next() {
+                    Tok::Ident(s) => value = s,
+                    Tok::Int(n) => value = n.to_string(),
+                    t => return Err(DbError::Parse(format!("bad pragma value near {:?}", t))),
+                }
+            }
+            return Ok(Stmt::Pragma { name, value });
+        }
         Err(DbError::Parse(format!(
             "unsupported statement near {:?}",
             self.peek()
@@ -284,23 +414,30 @@ impl Parser {
         loop {
             let cname = self.ident()?;
             let tyname = self.ident()?;
-            let ty = Type::parse(&tyname).ok_or_else(|| {
-                DbError::Parse(format!("unknown type '{}'", tyname))
-            })?;
+            let ty = Type::parse(&tyname)
+                .ok_or_else(|| DbError::Parse(format!("unknown type '{}'", tyname)))?;
             let mut primary = false;
             if self.kw("PRIMARY") {
                 self.next();
                 self.expect_kw("KEY")?;
                 primary = true;
             }
-            cols.push(ColDef { name: cname, ty, primary });
+            cols.push(ColDef {
+                name: cname,
+                ty,
+                primary,
+            });
             if self.eat_sym(",") {
                 continue;
             }
             break;
         }
         self.expect_sym(")")?;
-        Ok(Stmt::CreateTable { name, cols, if_not_exists })
+        Ok(Stmt::CreateTable {
+            name,
+            cols,
+            if_not_exists,
+        })
     }
 
     fn eat_sym(&mut self, s: &str) -> bool {
@@ -357,15 +494,20 @@ impl Parser {
         }
     }
 
-    fn select(&mut self) -> DbResult<Stmt> {
+    fn select(&mut self) -> DbResult<SelectStmt> {
         self.next();
-        let mut star = false;
-        let mut columns = Vec::new();
+        let mut items = Vec::new();
         if self.eat_sym("*") {
-            star = true;
+            items.push(SelectItem::Star);
         } else {
             loop {
-                columns.push(self.ident()?);
+                let expr = self.expr()?;
+                let label = if self.eat_kw("AS") {
+                    Some(self.ident()?)
+                } else {
+                    None
+                };
+                items.push(SelectItem::Expr { expr, label });
                 if self.eat_sym(",") {
                     continue;
                 }
@@ -373,23 +515,117 @@ impl Parser {
             }
         }
         self.expect_kw("FROM")?;
-        let table = self.ident()?;
+        let from = self.parse_from_clause()?;
         let selection = self.where_clause()?;
-        let mut order = None;
+        let mut group_by = Vec::new();
+        if self.eat_kw("GROUP") {
+            self.expect_kw("BY")?;
+            loop {
+                group_by.push(self.order_key()?);
+                if self.eat_sym(",") {
+                    continue;
+                }
+                break;
+            }
+        }
+        let having = if self.eat_kw("HAVING") {
+            Some(self.expr()?)
+        } else {
+            None
+        };
+        let mut order = Vec::new();
         if self.eat_kw("ORDER") {
             self.expect_kw("BY")?;
-            let col = self.ident()?;
-            let asc = if self.eat_kw("DESC") { false } else { true };
-            order = Some((col, asc));
+            loop {
+                let e = self.order_key()?;
+                let asc = if self.eat_kw("DESC") {
+                    false
+                } else {
+                    self.eat_kw("ASC");
+                    true
+                };
+                order.push((e, asc));
+                if self.eat_sym(",") {
+                    continue;
+                }
+                break;
+            }
         }
         let mut limit = None;
+        let mut offset = None;
         if self.eat_kw("LIMIT") {
             match self.next() {
                 Tok::Int(n) if n >= 0 => limit = Some(n as u64),
                 t => return Err(DbError::Parse(format!("bad LIMIT {:?}", t))),
             }
+            if self.eat_kw("OFFSET") {
+                match self.next() {
+                    Tok::Int(n) if n >= 0 => offset = Some(n as u64),
+                    t => return Err(DbError::Parse(format!("bad OFFSET {:?}", t))),
+                }
+            }
         }
-        Ok(Stmt::Select { table, columns, star, selection, order, limit })
+        Ok(SelectStmt {
+            items,
+            from,
+            selection,
+            group_by,
+            having,
+            order,
+            limit,
+            offset,
+        })
+    }
+
+    fn parse_from_clause(&mut self) -> DbResult<FromClause> {
+        let mut left = self.table_ref()?;
+        while self.kw("JOIN") || self.kw("INNER") {
+            if self.eat_kw("INNER") {
+                self.expect_kw("JOIN")?;
+            } else {
+                self.next();
+            }
+            let (name, alias) = self.table_ref_parts()?;
+            self.expect_kw("ON")?;
+            let on = self.expr()?;
+            left = FromClause::Join {
+                left: Box::new(left),
+                join: Box::new(JoinSpec { name, alias, on }),
+            };
+        }
+        Ok(left)
+    }
+
+    fn table_ref_parts(&mut self) -> DbResult<(String, Option<String>)> {
+        let name = self.ident()?;
+        let alias = if self.eat_kw("AS") {
+            Some(self.ident()?)
+        } else {
+            None
+        };
+        Ok((name, alias))
+    }
+
+    fn table_ref(&mut self) -> DbResult<FromClause> {
+        let (name, alias) = self.table_ref_parts()?;
+        Ok(FromClause::Table { name, alias })
+    }
+
+    fn order_key(&mut self) -> DbResult<ExprAst> {
+        match self.next() {
+            Tok::Ident(name) => {
+                if self.eat_sym(".") {
+                    let col = self.ident()?;
+                    Ok(ExprAst::QCol {
+                        table: Some(name),
+                        name: col,
+                    })
+                } else {
+                    Ok(ExprAst::QCol { table: None, name })
+                }
+            }
+            t => Err(DbError::Parse(format!("bad ORDER BY key {:?}", t))),
+        }
     }
 
     fn where_clause(&mut self) -> DbResult<Option<ExprAst>> {
@@ -416,7 +652,11 @@ impl Parser {
             break;
         }
         let selection = self.where_clause()?;
-        Ok(Stmt::Update { table, sets, selection })
+        Ok(Stmt::Update {
+            table,
+            sets,
+            selection,
+        })
     }
 
     fn expr(&mut self) -> DbResult<ExprAst> {
@@ -451,6 +691,59 @@ impl Parser {
 
     fn cmp_expr(&mut self) -> DbResult<ExprAst> {
         let l = self.add_expr()?;
+        if self.eat_kw("IS") {
+            let negated = self.eat_kw("NOT");
+            self.expect_kw("NULL")?;
+            return Ok(ExprAst::IsNull {
+                e: Box::new(l),
+                negated,
+            });
+        }
+        let negated = self.eat_kw("NOT");
+        if self.eat_kw("LIKE") {
+            let pattern = match self.next() {
+                Tok::Str(s) => s,
+                t => return Err(DbError::Parse(format!("LIKE needs a string, got {:?}", t))),
+            };
+            return Ok(ExprAst::Like {
+                e: Box::new(l),
+                pattern,
+                negated,
+            });
+        }
+        if self.eat_kw("BETWEEN") {
+            let lo = self.add_expr()?;
+            self.expect_kw("AND")?;
+            let hi = self.add_expr()?;
+            return Ok(ExprAst::Between {
+                e: Box::new(l),
+                lo: Box::new(lo),
+                hi: Box::new(hi),
+                negated,
+            });
+        }
+        if self.eat_kw("IN") {
+            self.expect_sym("(")?;
+            let mut vals = Vec::new();
+            loop {
+                vals.push(self.literal()?);
+                if self.eat_sym(",") {
+                    continue;
+                }
+                break;
+            }
+            self.expect_sym(")")?;
+            return Ok(ExprAst::InList {
+                e: Box::new(l),
+                vals,
+                negated,
+            });
+        }
+        if negated {
+            return Err(DbError::Parse(
+                "expected LIKE, BETWEEN or IN after NOT".into(),
+            ));
+        }
         let op = match self.peek() {
             Tok::Sym(s) => match s.as_str() {
                 "=" => Some(CmpOp::Eq),
@@ -466,7 +759,11 @@ impl Parser {
         if let Some(op) = op {
             self.pos += 1;
             let r = self.add_expr()?;
-            return Ok(ExprAst::Cmp { op, l: Box::new(l), r: Box::new(r) });
+            return Ok(ExprAst::Cmp {
+                op,
+                l: Box::new(l),
+                r: Box::new(r),
+            });
         }
         Ok(l)
     }
@@ -481,7 +778,11 @@ impl Parser {
             };
             self.pos += 1;
             let r = self.mul_expr()?;
-            l = ExprAst::Arith { op, l: Box::new(l), r: Box::new(r) };
+            l = ExprAst::Arith {
+                op,
+                l: Box::new(l),
+                r: Box::new(r),
+            };
         }
         Ok(l)
     }
@@ -496,7 +797,11 @@ impl Parser {
             };
             self.pos += 1;
             let r = self.unary()?;
-            l = ExprAst::Arith { op, l: Box::new(l), r: Box::new(r) };
+            l = ExprAst::Arith {
+                op,
+                l: Box::new(l),
+                r: Box::new(r),
+            };
         }
         Ok(l)
     }
@@ -522,14 +827,37 @@ impl Parser {
         match self.next() {
             Tok::Ident(name) => {
                 if name.eq_ignore_ascii_case("NULL") {
-                    Ok(ExprAst::Lit(Value::Null))
-                } else if name.eq_ignore_ascii_case("TRUE") {
-                    Ok(ExprAst::Lit(Value::Bool(true)))
-                } else if name.eq_ignore_ascii_case("FALSE") {
-                    Ok(ExprAst::Lit(Value::Bool(false)))
-                } else {
-                    Ok(ExprAst::Col(name))
+                    return Ok(ExprAst::Lit(Value::Null));
                 }
+                if name.eq_ignore_ascii_case("TRUE") {
+                    return Ok(ExprAst::Lit(Value::Bool(true)));
+                }
+                if name.eq_ignore_ascii_case("FALSE") {
+                    return Ok(ExprAst::Lit(Value::Bool(false)));
+                }
+                if let Some(func) = AggFunc::parse(&name) {
+                    self.expect_sym("(")?;
+                    if self.eat_sym("*") {
+                        self.expect_sym(")")?;
+                        return Ok(ExprAst::AggCall { func, arg: None });
+                    }
+                    let arg = if matches!(self.peek(), Tok::Sym(s) if s == ")") {
+                        self.pos += 1;
+                        None
+                    } else {
+                        Some(Box::new(self.expr()?))
+                    };
+                    self.expect_sym(")")?;
+                    return Ok(ExprAst::AggCall { func, arg });
+                }
+                if self.eat_sym(".") {
+                    let col = self.ident()?;
+                    return Ok(ExprAst::QCol {
+                        table: Some(name),
+                        name: col,
+                    });
+                }
+                Ok(ExprAst::QCol { table: None, name })
             }
             Tok::Int(i) => Ok(ExprAst::Lit(Value::Int(i))),
             Tok::Num(f) => Ok(ExprAst::Lit(Value::Float(f))),

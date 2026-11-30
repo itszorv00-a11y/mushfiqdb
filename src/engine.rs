@@ -8,14 +8,12 @@
 
 use crate::btree;
 use crate::catalog::{Catalog, TableMeta};
-use crate::exec::{Plan, ExprAst};
+use crate::exec::{AggFunc, ExprAst, Plan, Schema};
 use crate::mvcc::{self, Tx, Version, WriteOp};
 use crate::pager::Pager;
-use crate::sql::{parse_statements, Stmt};
+use crate::sql::{parse_statements, FromClause, SelectItem, SelectStmt, Stmt};
 use crate::types::{decode_row, encode_row, DbError, DbResult, Type, Value};
-use crate::wal::{
-    self, Wal, REC_COMMIT, REC_DELETE, REC_INSERT,
-};
+use crate::wal::{self, Wal, REC_COMMIT, REC_DELETE, REC_INSERT};
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::sync::Mutex;
@@ -56,6 +54,17 @@ pub struct Inner {
     pub explicit_tx: bool,
     pub next_tx_id: u64,
     pub since_checkpoint: usize,
+    pub sync: SyncMode,
+}
+
+/// Durability knob, mirroring SQLite's `PRAGMA synchronous`. FULL fsyncs the
+/// WAL before every commit ack; NORMAL/OFF push bytes to the OS and only
+/// fsync at checkpoints.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SyncMode {
+    Off,
+    Normal,
+    Full,
 }
 
 pub struct Database {
@@ -94,7 +103,7 @@ impl Database {
                     let commit_ts = r.u64()?;
                     if commit_ts > cat.last_commit_ts {
                         if let Some(ops) = pending.remove(&rec.tx) {
-                        for op in ops {
+                            for op in ops {
                                 replay(&mut pager, &mut cat, op, commit_ts)?;
                             }
                         }
@@ -120,13 +129,17 @@ impl Database {
                 explicit_tx: false,
                 next_tx_id: 1,
                 since_checkpoint: 0,
+                sync: SyncMode::Full,
             }),
         })
     }
 
     pub fn exec(&self, sql: &str) -> DbResult<QueryResult> {
         let stmts = parse_statements(sql)?;
-        let mut inner = self.inner.lock().map_err(|_| DbError::Exec("lock poisoned".into()))?;
+        let mut inner = self
+            .inner
+            .lock()
+            .map_err(|_| DbError::Exec("lock poisoned".into()))?;
         let mut last = QueryResult::status("OK");
         for stmt in stmts {
             last = Self::exec_stmt(&mut inner, stmt)?;
@@ -135,9 +148,14 @@ impl Database {
     }
 
     pub fn checkpoint(&self) -> DbResult<()> {
-        let mut inner = self.inner.lock().map_err(|_| DbError::Exec("lock poisoned".into()))?;
+        let mut inner = self
+            .inner
+            .lock()
+            .map_err(|_| DbError::Exec("lock poisoned".into()))?;
         if inner.tx.is_some() {
-            return Err(DbError::Exec("cannot checkpoint inside a transaction".into()));
+            return Err(DbError::Exec(
+                "cannot checkpoint inside a transaction".into(),
+            ));
         }
         inner.checkpoint()
     }
@@ -171,19 +189,42 @@ impl Database {
                 inner.explicit_tx = false;
                 Ok(QueryResult::status("ROLLBACK"))
             }
-            Stmt::CreateTable { name, cols, if_not_exists } => {
-                create_table(inner, name, cols, if_not_exists)
-            }
+            Stmt::CreateTable {
+                name,
+                cols,
+                if_not_exists,
+            } => create_table(inner, name, cols, if_not_exists),
             Stmt::DropTable { name } => drop_table(inner, name),
             Stmt::ShowTables => show_tables(inner),
             Stmt::Insert { table, values } => exec_insert(inner, &table, values),
-            Stmt::Select { table, columns, star, selection, order, limit } => {
-                exec_select(inner, &table, columns, star, selection, order, limit)
-            }
-            Stmt::Update { table, sets, selection } => exec_update(inner, &table, sets, selection),
+            Stmt::Select(stmt) => exec_select(inner, stmt),
+            Stmt::Update {
+                table,
+                sets,
+                selection,
+            } => exec_update(inner, &table, sets, selection),
             Stmt::Delete { table, selection } => exec_delete(inner, &table, selection),
+            Stmt::Pragma { name, value } => exec_pragma(inner, &name, &value),
         }
     }
+}
+
+fn exec_pragma(inner: &mut Inner, name: &str, value: &str) -> DbResult<QueryResult> {
+    if name.eq_ignore_ascii_case("synchronous") {
+        inner.sync = match value.to_ascii_uppercase().as_str() {
+            "0" | "OFF" => SyncMode::Off,
+            "1" | "NORMAL" => SyncMode::Normal,
+            "2" | "FULL" => SyncMode::Full,
+            other => {
+                return Err(DbError::Exec(format!(
+                    "unknown synchronous mode '{}'",
+                    other
+                )))
+            }
+        };
+        return Ok(QueryResult::status("OK"));
+    }
+    Err(DbError::Exec(format!("unsupported pragma '{}'", name)))
 }
 
 fn table_idx(inner: &Inner, name: &str) -> DbResult<usize> {
@@ -291,11 +332,7 @@ fn coerce(v: Value, ty: Type) -> DbResult<Value> {
     )))
 }
 
-fn exec_insert(
-    inner: &mut Inner,
-    table: &str,
-    values: Vec<Vec<Value>>,
-) -> DbResult<QueryResult> {
+fn exec_insert(inner: &mut Inner, table: &str, values: Vec<Vec<Value>>) -> DbResult<QueryResult> {
     let tidx = table_idx(inner, table)?;
     let meta = inner.cat.tables[tidx].clone();
     let pk = meta
@@ -332,10 +369,7 @@ fn exec_insert(
         let key = row[pk].encode_key()?;
 
         let exists = read_committed_row(inner, tidx, &key, tx.begin_ts)?.is_some()
-            || matches!(
-                tx.read_own_write(meta.id, &key),
-                Some(WriteOp::Put(_))
-            );
+            || matches!(tx.read_own_write(meta.id, &key), Some(WriteOp::Put(_)));
         if exists {
             if explicit {
                 inner.tx = Some(tx);
@@ -381,83 +415,448 @@ fn read_committed_row(
     }
 }
 
+/// Build the base scan for one table: a `pk = literal` conjunct becomes an
+/// index scan with the remaining conjuncts pushed down as a filter.
 fn build_scan_plan(
-    inner: &Inner,
     tidx: usize,
-    selection: &Option<ExprAst>,
+    meta: &TableMeta,
+    schema: &Schema,
+    selection: Option<&ExprAst>,
 ) -> DbResult<Plan> {
-    let meta = &inner.cat.tables[tidx];
-    let base = match selection {
-        Some(e) => match e.as_pk_lookup(meta) {
-            Some(key) => Plan::IndexScan { table: tidx, key },
-            None => Plan::Filter {
-                src: Box::new(Plan::SeqScan { table: tidx }),
-                expr: e.bind(meta)?,
-            },
-        },
+    let pk = meta
+        .pk_index()
+        .ok_or_else(|| DbError::Bind("table has no primary key".into()))?;
+    Ok(match selection {
+        Some(e) => {
+            let mut conjuncts = ExprAst::conjuncts(e);
+            let mut base = None;
+            if let Some((pos, key)) = ExprAst::find_pk_eq_pos(&conjuncts, schema, pk) {
+                conjuncts.remove(pos);
+                base = Some(Plan::IndexScan { table: tidx, key });
+            }
+            let base = base.unwrap_or(Plan::SeqScan { table: tidx });
+            match ExprAst::and_all(conjuncts) {
+                Some(rest) => Plan::Filter {
+                    src: Box::new(base),
+                    expr: rest.bind(schema)?,
+                },
+                None => base,
+            }
+        }
         None => Plan::SeqScan { table: tidx },
-    };
-    Ok(base)
+    })
 }
 
-fn exec_select(
-    inner: &mut Inner,
-    table: &str,
-    columns: Vec<String>,
-    star: bool,
-    selection: Option<ExprAst>,
-    order: Option<(String, bool)>,
-    limit: Option<u64>,
-) -> DbResult<QueryResult> {
-    let tidx = table_idx(inner, table)?;
+struct FromSide {
+    tidx: usize,
+    schema: Schema,
+}
+
+fn resolve_from(inner: &Inner, from: &FromClause) -> DbResult<(FromSide, Option<FromSide>)> {
+    let side = |name: &str, alias: &Option<String>| -> DbResult<FromSide> {
+        let tidx = table_idx(inner, name)?;
+        let schema = Schema::from_table(&inner.cat.tables[tidx], alias.as_deref());
+        Ok(FromSide { tidx, schema })
+    };
+    match from {
+        FromClause::Table { name, alias } => Ok((side(name, alias)?, None)),
+        FromClause::Join { left, join } => {
+            let l = match left.as_ref() {
+                FromClause::Table { name, alias } => side(name, alias)?,
+                FromClause::Join { .. } => {
+                    return Err(DbError::Bind("only one JOIN is supported".into()))
+                }
+            };
+            let r = side(&join.name, &join.alias)?;
+            Ok((l, Some(r)))
+        }
+    }
+}
+
+fn bind_col(table: Option<&str>, name: &str) -> DbError {
+    match table {
+        Some(t) => DbError::Bind(format!("no such column '{}.{}'", t, name)),
+        None => DbError::Bind(format!("no such column '{}' in query", name)),
+    }
+}
+
+fn exec_select(inner: &mut Inner, stmt: SelectStmt) -> DbResult<QueryResult> {
     let snapshot = inner
         .tx
         .as_ref()
         .map(|t| t.begin_ts)
         .unwrap_or(inner.cat.last_commit_ts);
     let tx = inner.tx.as_ref();
-    let mut plan = build_scan_plan(inner, tidx, &selection)?;
-    let meta = inner.cat.tables[tidx].clone();
 
-    if !star {
-        let mut exprs = Vec::new();
-        for c in &columns {
-            let idx = meta.col_index(c).ok_or_else(|| {
-                DbError::Bind(format!("no such column '{}' in table '{}'", c, meta.name))
-            })?;
-            exprs.push(crate::exec::Expr::Col(idx));
+    let (left, right) = resolve_from(inner, &stmt.from)?;
+    let mut schema = left.schema.clone();
+    let mut base = match &right {
+        None => build_scan_plan(
+            left.tidx,
+            &inner.cat.tables[left.tidx],
+            &schema,
+            stmt.selection.as_ref(),
+        )?,
+        Some(r) => {
+            schema = Schema::concat(&left.schema, &r.schema);
+            let join = match &stmt.from {
+                FromClause::Join { join, .. } => join,
+                _ => unreachable!(),
+            };
+            let on = join.on.bind(&schema)?;
+            let mut plan = Plan::Join {
+                left: Box::new(Plan::SeqScan { table: left.tidx }),
+                right: Box::new(Plan::SeqScan { table: r.tidx }),
+                left_width: left.schema.len(),
+                on,
+            };
+            if let Some(e) = &stmt.selection {
+                plan = Plan::Filter {
+                    src: Box::new(plan),
+                    expr: e.bind(&schema)?,
+                };
+            }
+            plan
         }
-        plan = Plan::Project {
-            src: Box::new(plan),
+    };
+
+    let mut has_agg = !stmt.group_by.is_empty() || stmt.having.is_some();
+    for item in &stmt.items {
+        if let SelectItem::Expr { expr, .. } = item {
+            let mut aggs = Vec::new();
+            ExprAst::collect_aggs(expr, &mut aggs);
+            if !aggs.is_empty() {
+                has_agg = true;
+            }
+        }
+    }
+    if has_agg {
+        return exec_select_agg(
+            &mut inner.pager,
+            &inner.cat.tables,
+            stmt,
+            schema,
+            base,
+            tx,
+            snapshot,
+        );
+    }
+    if stmt.having.is_some() {
+        return Err(DbError::Bind(
+            "HAVING requires GROUP BY or aggregates".into(),
+        ));
+    }
+
+    let mut headers = Vec::new();
+    let mut project = false;
+    let mut exprs = Vec::new();
+    for item in &stmt.items {
+        match item {
+            SelectItem::Star => {
+                for (t, n) in &schema.cols {
+                    let dup = schema.cols.iter().filter(|(_, n2)| n2 == n).count() > 1;
+                    headers.push(match (t, dup) {
+                        (Some(t), true) => format!("{}.{}", t, n),
+                        _ => n.clone(),
+                    });
+                }
+            }
+            SelectItem::Expr { expr, label } => {
+                project = true;
+                exprs.push(expr.bind(&schema)?);
+                headers.push(
+                    label
+                        .clone()
+                        .unwrap_or_else(|| crate::sql::expr_label(expr)),
+                );
+            }
+        }
+    }
+
+    let mut keys = Vec::new();
+    for (e, asc) in &stmt.order {
+        let idx = match e {
+            ExprAst::QCol { table, name } => schema
+                .resolve(table.as_deref(), name)
+                .ok_or_else(|| bind_col(table.as_deref(), name))?,
+            _ => return Err(DbError::Bind("ORDER BY supports column names".into())),
+        };
+        keys.push((idx, !*asc));
+    }
+    if !keys.is_empty() {
+        base = Plan::Sort {
+            src: Box::new(base),
+            keys,
+        };
+    }
+    if project {
+        base = Plan::Project {
+            src: Box::new(base),
             exprs,
         };
     }
-    if let Some((col, asc)) = &order {
-        let idx = meta.col_index(col).ok_or_else(|| {
-            DbError::Bind(format!("no such column '{}' in table '{}'", col, meta.name))
-        })?;
-        plan = Plan::Sort {
-            src: Box::new(plan),
-            col: idx,
-            desc: !asc,
+    if stmt.limit.is_some() || stmt.offset.is_some() {
+        base = Plan::Limit {
+            src: Box::new(base),
+            n: stmt.limit.unwrap_or(u64::MAX),
+            offset: stmt.offset.unwrap_or(0),
         };
     }
-    if let Some(n) = limit {
-        plan = Plan::Limit { src: Box::new(plan), n };
+
+    let rows = crate::exec::run_plan(&mut inner.pager, &inner.cat.tables, tx, snapshot, &base)?;
+    Ok(QueryResult {
+        headers,
+        rows,
+        rows_affected: 0,
+    })
+}
+
+/// Bind an expression against the output of an Aggregate node: column refs
+/// must name a grouping column; aggregate calls resolve to their slot.
+fn bind_over_output(
+    e: &ExprAst,
+    group_cols: &[(String, usize)],
+    aggs: &[ExprAst],
+) -> DbResult<crate::exec::Expr> {
+    use crate::exec::Expr;
+    Ok(match e {
+        ExprAst::AggCall { func, arg } => {
+            if !matches!(func, AggFunc::Count) && arg.is_none() {
+                return Err(DbError::Bind(format!(
+                    "{} requires an argument",
+                    func.name()
+                )));
+            }
+            let label = crate::sql::expr_label(e);
+            let slot = aggs
+                .iter()
+                .position(|a| crate::sql::expr_label(a) == label)
+                .ok_or_else(|| DbError::Bind(format!("unknown aggregate {}", label)))?;
+            Expr::Col(group_cols.len() + slot)
+        }
+        ExprAst::QCol { name, .. } => {
+            match group_cols
+                .iter()
+                .position(|(n, _)| name.eq_ignore_ascii_case(n))
+            {
+                Some(pos) => Expr::Col(pos),
+                None => {
+                    return Err(DbError::Bind(format!(
+                        "column '{}' must appear in GROUP BY or be an aggregate",
+                        name
+                    )))
+                }
+            }
+        }
+        ExprAst::Lit(v) => Expr::Lit(v.clone()),
+        ExprAst::Cmp { op, l, r } => Expr::Cmp {
+            op: *op,
+            l: Box::new(bind_over_output(l, group_cols, aggs)?),
+            r: Box::new(bind_over_output(r, group_cols, aggs)?),
+        },
+        ExprAst::Arith { op, l, r } => Expr::Arith {
+            op: *op,
+            l: Box::new(bind_over_output(l, group_cols, aggs)?),
+            r: Box::new(bind_over_output(r, group_cols, aggs)?),
+        },
+        ExprAst::And(l, r) => Expr::And(
+            Box::new(bind_over_output(l, group_cols, aggs)?),
+            Box::new(bind_over_output(r, group_cols, aggs)?),
+        ),
+        ExprAst::Or(l, r) => Expr::Or(
+            Box::new(bind_over_output(l, group_cols, aggs)?),
+            Box::new(bind_over_output(r, group_cols, aggs)?),
+        ),
+        ExprAst::Not(e2) => Expr::Not(Box::new(bind_over_output(e2, group_cols, aggs)?)),
+        ExprAst::IsNull { e: e2, negated } => Expr::IsNull {
+            e: Box::new(bind_over_output(e2, group_cols, aggs)?),
+            negated: *negated,
+        },
+        ExprAst::Like {
+            e: e2,
+            pattern,
+            negated,
+        } => Expr::Like {
+            e: Box::new(bind_over_output(e2, group_cols, aggs)?),
+            pattern: pattern.clone(),
+            negated: *negated,
+        },
+        ExprAst::Between {
+            e: e2,
+            lo,
+            hi,
+            negated,
+        } => Expr::Between {
+            e: Box::new(bind_over_output(e2, group_cols, aggs)?),
+            lo: Box::new(bind_over_output(lo, group_cols, aggs)?),
+            hi: Box::new(bind_over_output(hi, group_cols, aggs)?),
+            negated: *negated,
+        },
+        ExprAst::InList {
+            e: e2,
+            vals,
+            negated,
+        } => Expr::InList {
+            e: Box::new(bind_over_output(e2, group_cols, aggs)?),
+            vals: vals.clone(),
+            negated: *negated,
+        },
+    })
+}
+
+fn exec_select_agg(
+    pager: &mut Pager,
+    tables: &[TableMeta],
+    stmt: SelectStmt,
+    schema: Schema,
+    base: Plan,
+    tx: Option<&Tx>,
+    snapshot: u64,
+) -> DbResult<QueryResult> {
+    let mut group_cols: Vec<(String, usize)> = Vec::new();
+    for g in &stmt.group_by {
+        let (table, name) = match g {
+            ExprAst::QCol { table, name } => (table.as_deref(), name.clone()),
+            _ => return Err(DbError::Bind("GROUP BY supports column names".into())),
+        };
+        let idx = schema
+            .resolve(table, &name)
+            .ok_or_else(|| bind_col(table, &name))?;
+        if group_cols
+            .iter()
+            .any(|(n, _)| n.eq_ignore_ascii_case(&name))
+        {
+            return Err(DbError::Bind(format!(
+                "duplicate GROUP BY column '{}'",
+                name
+            )));
+        }
+        group_cols.push((name, idx));
     }
 
-    let rows = crate::exec::run_plan(
-        &mut inner.pager,
-        &inner.cat.tables,
-        tx,
-        snapshot,
-        &plan,
-    )?;
-    let headers = if star {
-        meta.columns.iter().map(|c| c.name.clone()).collect()
-    } else {
-        columns
+    let mut agg_asts: Vec<ExprAst> = Vec::new();
+    for item in &stmt.items {
+        if let SelectItem::Expr { expr, .. } = item {
+            ExprAst::collect_aggs(expr, &mut agg_asts);
+        }
+    }
+    if let Some(h) = &stmt.having {
+        ExprAst::collect_aggs(h, &mut agg_asts);
+    }
+    let mut aggs = Vec::with_capacity(agg_asts.len());
+    for a in &agg_asts {
+        if let ExprAst::AggCall { func, arg } = a {
+            if !matches!(func, AggFunc::Count) && arg.is_none() {
+                return Err(DbError::Bind(format!(
+                    "{} requires an argument",
+                    func.name()
+                )));
+            }
+            let bound = match arg {
+                Some(e) => Some(e.bind(&schema)?),
+                None => None,
+            };
+            aggs.push((*func, bound));
+        }
+    }
+
+    let group_idx: Vec<usize> = group_cols.iter().map(|(_, i)| *i).collect();
+    let mut plan = Plan::Aggregate {
+        src: Box::new(base),
+        group: group_idx,
+        aggs,
     };
+    if let Some(h) = &stmt.having {
+        plan = Plan::Filter {
+            src: Box::new(plan),
+            expr: bind_over_output(h, &group_cols, &agg_asts)?,
+        };
+    }
+
+    let out_name = |i: usize| -> String {
+        if i < group_cols.len() {
+            group_cols[i].0.clone()
+        } else {
+            crate::sql::expr_label(&agg_asts[i - group_cols.len()])
+        }
+    };
+    let mut keys = Vec::new();
+    for (e, asc) in &stmt.order {
+        let name = match e {
+            ExprAst::QCol { name, .. } => name,
+            _ => return Err(DbError::Bind("ORDER BY supports column names".into())),
+        };
+        let mut idx = group_cols
+            .iter()
+            .position(|(n, _)| n.eq_ignore_ascii_case(name));
+        if idx.is_none() {
+            for (item_pos, item) in stmt.items.iter().enumerate() {
+                if let SelectItem::Expr { expr, label } = item {
+                    let lbl = label
+                        .clone()
+                        .unwrap_or_else(|| crate::sql::expr_label(expr));
+                    if !lbl.eq_ignore_ascii_case(name) {
+                        continue;
+                    }
+                    if let ExprAst::AggCall { .. } = expr {
+                        let slot = agg_asts
+                            .iter()
+                            .position(|a| crate::sql::expr_label(a) == crate::sql::expr_label(expr))
+                            .ok_or_else(|| bind_col(None, name))?;
+                        idx = Some(group_cols.len() + slot);
+                    } else {
+                        idx = Some(item_pos.min(group_cols.len().saturating_sub(1)));
+                    }
+                    break;
+                }
+            }
+        }
+        if idx.is_none() {
+            idx = (0..group_cols.len() + agg_asts.len())
+                .find(|i| out_name(*i).eq_ignore_ascii_case(name));
+        }
+        let idx = idx.ok_or_else(|| bind_col(None, name))?;
+        keys.push((idx, !*asc));
+    }
+    if !keys.is_empty() {
+        plan = Plan::Sort {
+            src: Box::new(plan),
+            keys,
+        };
+    }
+
+    let mut headers = Vec::new();
+    let mut exprs = Vec::new();
+    for item in &stmt.items {
+        match item {
+            SelectItem::Star => {
+                return Err(DbError::Bind(
+                    "SELECT * is not supported with GROUP BY or aggregates".into(),
+                ));
+            }
+            SelectItem::Expr { expr, label } => {
+                exprs.push(bind_over_output(expr, &group_cols, &agg_asts)?);
+                headers.push(
+                    label
+                        .clone()
+                        .unwrap_or_else(|| crate::sql::expr_label(expr)),
+                );
+            }
+        }
+    }
+    plan = Plan::Project {
+        src: Box::new(plan),
+        exprs,
+    };
+    if stmt.limit.is_some() || stmt.offset.is_some() {
+        plan = Plan::Limit {
+            src: Box::new(plan),
+            n: stmt.limit.unwrap_or(u64::MAX),
+            offset: stmt.offset.unwrap_or(0),
+        };
+    }
+
+    let rows = crate::exec::run_plan(pager, tables, tx, snapshot, &plan)?;
     Ok(QueryResult {
         headers,
         rows,
@@ -476,6 +875,7 @@ fn exec_update(
     let pk = meta
         .pk_index()
         .ok_or_else(|| DbError::Bind("table has no primary key".into()))?;
+    let schema = Schema::from_table(&meta, None);
     let mut bound_sets = Vec::with_capacity(sets.len());
     for (col, e) in &sets {
         if meta.col_index(col) == Some(pk) {
@@ -484,23 +884,17 @@ fn exec_update(
         let idx = meta.col_index(col).ok_or_else(|| {
             DbError::Bind(format!("no such column '{}' in table '{}'", col, meta.name))
         })?;
-        bound_sets.push((idx, e.bind(&meta)?));
+        bound_sets.push((idx, e.bind(&schema)?));
     }
 
-    let plan = build_scan_plan(inner, tidx, &selection)?;
+    let plan = build_scan_plan(tidx, &meta, &schema, selection.as_ref())?;
     let snapshot = inner
         .tx
         .as_ref()
         .map(|t| t.begin_ts)
         .unwrap_or(inner.cat.last_commit_ts);
     let tx_ref = inner.tx.as_ref();
-    let rows = crate::exec::run_plan(
-        &mut inner.pager,
-        &inner.cat.tables,
-        tx_ref,
-        snapshot,
-        &plan,
-    )?;
+    let rows = crate::exec::run_plan(&mut inner.pager, &inner.cat.tables, tx_ref, snapshot, &plan)?;
 
     let explicit = inner.tx.is_some();
     let mut tx = match inner.tx.take() {
@@ -540,20 +934,15 @@ fn exec_delete(
         .pk_index()
         .ok_or_else(|| DbError::Bind("table has no primary key".into()))?;
 
-    let plan = build_scan_plan(inner, tidx, &selection)?;
+    let schema = Schema::from_table(&meta, None);
+    let plan = build_scan_plan(tidx, &meta, &schema, selection.as_ref())?;
     let snapshot = inner
         .tx
         .as_ref()
         .map(|t| t.begin_ts)
         .unwrap_or(inner.cat.last_commit_ts);
     let tx_ref = inner.tx.as_ref();
-    let rows = crate::exec::run_plan(
-        &mut inner.pager,
-        &inner.cat.tables,
-        tx_ref,
-        snapshot,
-        &plan,
-    )?;
+    let rows = crate::exec::run_plan(&mut inner.pager, &inner.cat.tables, tx_ref, snapshot, &plan)?;
 
     let explicit = inner.tx.is_some();
     let mut tx = match inner.tx.take() {
@@ -717,18 +1106,19 @@ impl Inner {
                     )?;
                 }
                 WriteOp::Del => {
-                    self.wal.append(
-                        tx.id,
-                        REC_DELETE,
-                        &wal::Wal::append_delete_data(*tid, key),
-                    )?;
+                    self.wal
+                        .append(tx.id, REC_DELETE, &wal::Wal::append_delete_data(*tid, key))?;
                     apply_del(&mut self.pager, &mut self.cat, *tid, key, commit_ts, floor)?;
                 }
             }
         }
         let mut d = Vec::new();
         crate::bytesio::put_u64(&mut d, commit_ts);
-        self.wal.append_and_flush(tx.id, REC_COMMIT, &d)?;
+        self.wal.append(tx.id, REC_COMMIT, &d)?;
+        match self.sync {
+            SyncMode::Full => self.wal.flush()?,
+            _ => self.wal.flush_buf()?,
+        }
         self.cat.last_commit_ts = commit_ts;
         self.since_checkpoint += tx.order.len() + 1;
         if self.since_checkpoint >= CHECKPOINT_EVERY {

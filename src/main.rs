@@ -147,8 +147,10 @@ fn raft(args: &[String]) -> Result<(), DbError> {
         .ok_or_else(|| DbError::Exec("missing --id".into()))?
         .parse()
         .map_err(|_| DbError::Exec("--id must be a number".into()))?;
-    let listen = arg_of(args, "--listen").ok_or_else(|| DbError::Exec("missing --listen".into()))?;
-    let peers_spec = arg_of(args, "--peers").ok_or_else(|| DbError::Exec("missing --peers".into()))?;
+    let listen =
+        arg_of(args, "--listen").ok_or_else(|| DbError::Exec("missing --listen".into()))?;
+    let peers_spec =
+        arg_of(args, "--peers").ok_or_else(|| DbError::Exec("missing --peers".into()))?;
     let dir = PathBuf::from(arg_of(args, "--dir").unwrap_or_else(|| format!("raft-node-{}", id)));
     let mut peers: Vec<(u64, String)> = Vec::new();
     for part in peers_spec.split(',') {

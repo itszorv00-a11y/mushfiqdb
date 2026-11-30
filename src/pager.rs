@@ -34,6 +34,7 @@ impl Pager {
             .read(true)
             .write(true)
             .create(true)
+            .truncate(false)
             .open(path)?;
         let (num_pages, freelist_head) = if exists && file.metadata()?.len() > 0 {
             let mut buf = vec![0u8; PAGE_SIZE];
@@ -45,7 +46,10 @@ impl Pager {
             }
             let ps = r.u32()? as usize;
             if ps != PAGE_SIZE {
-                return Err(DbError::Corrupt(format!("page size {} != {}", ps, PAGE_SIZE)));
+                return Err(DbError::Corrupt(format!(
+                    "page size {} != {}",
+                    ps, PAGE_SIZE
+                )));
             }
             (r.u32()?, r.u32()?)
         } else {
@@ -91,8 +95,7 @@ impl Pager {
             data: Box::new([0u8; PAGE_SIZE]),
             dirty: true,
         };
-        pb.data[..data.len().min(PAGE_SIZE)]
-            .copy_from_slice(&data[..data.len().min(PAGE_SIZE)]);
+        pb.data[..data.len().min(PAGE_SIZE)].copy_from_slice(&data[..data.len().min(PAGE_SIZE)]);
         self.cache.insert(id, pb);
         Ok(())
     }
@@ -110,8 +113,13 @@ impl Pager {
         if id == self.num_pages {
             self.num_pages += 1;
         }
-        self.cache
-            .insert(id, PageBuf { data: Box::new([0u8; PAGE_SIZE]), dirty: true });
+        self.cache.insert(
+            id,
+            PageBuf {
+                data: Box::new([0u8; PAGE_SIZE]),
+                dirty: true,
+            },
+        );
         Ok(id)
     }
 
