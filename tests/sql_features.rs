@@ -228,3 +228,208 @@ fn update_delete_with_new_predicates() {
     let r = exec(&db, "SELECT COUNT(*) FROM emp");
     assert_eq!(cell(&r, 0, 0), Value::Int(3));
 }
+
+#[test]
+fn secondary_index_lookup_and_maintenance() {
+    let dir = tmpdir("index");
+    let db = Database::open(&dir).unwrap();
+    seed(&db);
+
+    exec(&db, "CREATE INDEX idx_dept ON emp (dept)");
+    exec(&db, "CREATE INDEX idx_salary ON emp (salary)");
+
+    // Duplicates are fine; lookups return every matching row.
+    let r = exec(&db, "SELECT id FROM emp WHERE dept = 'eng' ORDER BY id");
+    assert_eq!(r.rows.len(), 3);
+    assert_eq!(cell(&r, 0, 0), Value::Int(1));
+    assert_eq!(cell(&r, 2, 0), Value::Int(5));
+
+    let r = exec(&db, "SELECT id FROM emp WHERE salary = 80");
+    assert_eq!(r.rows.len(), 1);
+    assert_eq!(cell(&r, 0, 0), Value::Int(3));
+
+    // UPDATE moves the row between index entries.
+    exec(&db, "UPDATE emp SET dept = 'hr' WHERE id = 5");
+    let r = exec(&db, "SELECT id FROM emp WHERE dept = 'hr'");
+    assert_eq!(r.rows.len(), 1);
+    let r = exec(&db, "SELECT id FROM emp WHERE dept = 'eng' ORDER BY id");
+    assert_eq!(r.rows.len(), 2);
+
+    // DELETE drops the entry.
+    exec(&db, "DELETE FROM emp WHERE id = 2");
+    let r = exec(&db, "SELECT id FROM emp WHERE dept = 'eng'");
+    assert_eq!(r.rows.len(), 1);
+
+    // INSERT adds a new entry.
+    exec(&db, "INSERT INTO emp VALUES (7, 'Alia', 'eng', 55, 4)");
+    let r = exec(&db, "SELECT id FROM emp WHERE dept = 'eng' ORDER BY id");
+    assert_eq!(r.rows.len(), 2);
+    assert_eq!(cell(&r, 1, 0), Value::Int(7));
+
+    // NULL is never matched by an index lookup.
+    let r = exec(&db, "SELECT id FROM emp WHERE dept IS NULL");
+    assert_eq!(r.rows.len(), 1);
+
+    // The index survives restart and stays consistent.
+    drop(db);
+    let db = Database::open(&dir).unwrap();
+    let r = exec(&db, "SELECT id FROM emp WHERE dept = 'eng' ORDER BY id");
+    assert_eq!(r.rows.len(), 2);
+    assert_eq!(cell(&r, 0, 0), Value::Int(1));
+    let r = exec(&db, "SELECT id FROM emp WHERE salary = 70");
+    assert_eq!(r.rows.len(), 1);
+    assert_eq!(cell(&r, 0, 0), Value::Int(4));
+
+    exec(&db, "DROP INDEX idx_salary");
+    let r = exec(&db, "SELECT id FROM emp WHERE salary = 80 ORDER BY id");
+    assert_eq!(r.rows.len(), 1);
+    assert_eq!(cell(&r, 0, 0), Value::Int(3));
+}
+
+#[test]
+fn time_travel_reads() {
+    let dir = tmpdir("asof");
+    let db = Database::open(&dir).unwrap();
+    exec(&db, "CREATE TABLE acc (id INT PRIMARY KEY, balance INT)");
+    exec(&db, "INSERT INTO acc VALUES (1, 100)");
+    let r = exec(&db, "SHOW COMMIT_TS");
+    let ts_before = match cell(&r, 0, 0) {
+        Value::Int(n) => n as u64,
+        other => panic!("bad commit ts: {:?}", other),
+    };
+
+    exec(&db, "UPDATE acc SET balance = 250 WHERE id = 1");
+
+    // Current state reflects the update...
+    let r = exec(&db, "SELECT balance FROM acc WHERE id = 1");
+    assert_eq!(cell(&r, 0, 0), Value::Int(250));
+    // ...while the snapshot at the earlier commit shows the old value.
+    let sql = format!("SELECT balance FROM acc AS OF {} WHERE id = 1", ts_before);
+    let r = exec(&db, &sql);
+    assert_eq!(cell(&r, 0, 0), Value::Int(100));
+
+    // A second insert is invisible at the old snapshot.
+    exec(&db, "INSERT INTO acc VALUES (2, 99)");
+    let sql = format!("SELECT id FROM acc AS OF {}", ts_before);
+    let r = exec(&db, &sql);
+    assert_eq!(r.rows.len(), 1);
+    let r = exec(&db, "SELECT id FROM acc ORDER BY id");
+    assert_eq!(r.rows.len(), 2);
+
+    // Timestamps beyond the last commit are rejected.
+    let bad = format!("SELECT id FROM acc AS OF {}", ts_before + 5);
+    assert!(db.exec(&bad).is_err());
+}
+
+#[test]
+fn secondary_index_range_scans() {
+    let dir = tmpdir("idxrange");
+    let db = Database::open(&dir).unwrap();
+    exec(
+        &db,
+        "CREATE TABLE p (id INT PRIMARY KEY, age INT, city TEXT)",
+    );
+    for i in 1..=50 {
+        let age = i % 40;
+        let city = match i % 3 {
+            0 => "dhk",
+            1 => "ctg",
+            _ => "syl",
+        };
+        let sql = format!("INSERT INTO p VALUES ({}, {}, '{}')", i, age, city);
+        exec(&db, &sql);
+    }
+    exec(&db, "CREATE INDEX age_idx ON p(age)");
+    exec(&db, "CREATE INDEX city_idx ON p(city)");
+
+    let count = |d: &Database, sql: &str| -> i64 {
+        let r = exec(d, sql);
+        match cell(&r, 0, 0) {
+            Value::Int(n) => n,
+            other => panic!("bad count {:?} for {}", other, sql),
+        }
+    };
+
+    // Closed and half-open integer windows.
+    assert_eq!(
+        count(&db, "SELECT COUNT(*) FROM p WHERE age >= 30 AND age < 40"),
+        10
+    );
+    assert_eq!(count(&db, "SELECT COUNT(*) FROM p WHERE age > 35"), 4);
+    assert_eq!(
+        count(&db, "SELECT COUNT(*) FROM p WHERE age BETWEEN 10 AND 20"),
+        12
+    );
+    assert_eq!(count(&db, "SELECT COUNT(*) FROM p WHERE age <= 5"), 11);
+
+    // Open-ended upper bound.
+    assert_eq!(count(&db, "SELECT COUNT(*) FROM p WHERE age >= 38"), 2);
+    // Open-ended lower bound.
+    assert_eq!(count(&db, "SELECT COUNT(*) FROM p WHERE age < 3"), 5);
+
+    // Boundary rows are included / excluded exactly per SQL semantics.
+    let r = exec(
+        &db,
+        "SELECT id FROM p WHERE age >= 30 AND age < 40 ORDER BY id",
+    );
+    let got: Vec<i64> = r
+        .rows
+        .iter()
+        .map(|row| match &row[0] {
+            Value::Int(n) => *n,
+            other => panic!("bad id {:?}", other),
+        })
+        .collect();
+    let want: Vec<i64> = (30..=39).collect();
+    assert_eq!(got, want);
+
+    // Text ranges order lexicographically: 'ctg' <= city < 'dhk'.
+    assert_eq!(
+        count(
+            &db,
+            "SELECT COUNT(*) FROM p WHERE city >= 'ctg' AND city < 'dhk'"
+        ),
+        17
+    );
+    assert_eq!(count(&db, "SELECT COUNT(*) FROM p WHERE city >= 'dhk'"), 33);
+
+    // NULL never satisfies a range (nor an equality), on either index.
+    exec(&db, "INSERT INTO p VALUES (51, NULL, NULL)");
+    assert_eq!(count(&db, "SELECT COUNT(*) FROM p WHERE age >= 0"), 50);
+    assert_eq!(count(&db, "SELECT COUNT(*) FROM p WHERE city >= ''"), 50);
+    assert_eq!(
+        count(&db, "SELECT COUNT(*) FROM p WHERE age BETWEEN 0 AND 100"),
+        50
+    );
+
+    // Ranges survive a restart through the persisted catalog.
+    drop(db);
+    let db = Database::open(&dir).unwrap();
+    assert_eq!(
+        count(&db, "SELECT COUNT(*) FROM p WHERE age >= 30 AND age < 40"),
+        10
+    );
+    assert_eq!(
+        count(
+            &db,
+            "SELECT COUNT(*) FROM p WHERE city >= 'ctg' AND city < 'dhk'"
+        ),
+        17
+    );
+
+    // Range + additional filter conjunct stays correct.
+    let r = exec(
+        &db,
+        "SELECT id FROM p WHERE age >= 30 AND age < 40 AND city = 'dhk' ORDER BY id",
+    );
+    let got: Vec<i64> = r
+        .rows
+        .iter()
+        .map(|row| match &row[0] {
+            Value::Int(n) => *n,
+            other => panic!("bad id {:?}", other),
+        })
+        .collect();
+    let want: Vec<i64> = (30..=39).filter(|i| i % 3 == 0).collect();
+    assert_eq!(got, want);
+}

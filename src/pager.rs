@@ -1,8 +1,15 @@
-//! Page-based storage: a file cut into fixed-size pages plus a simple
-//! write-back buffer pool.
+//! Page-based storage: a file cut into fixed-size pages plus a bounded
+//! write-back buffer pool with clock-sweep eviction.
 //!
 //! Page 0 is the super page: magic, page size, page count, freelist head.
 //! Freed pages are kept on a singly linked freelist inside the file.
+//!
+//! Eviction follows the classical clock-sweep algorithm (an approximation
+//! of LRU in the spirit of LeanStore's buffer management): every cached
+//! page carries a referenced bit, the hand clears it on the first pass and
+//! evicts on the second. Dirty victims are written back (never fsynced —
+//! the WAL is the durability record and recovery replay is idempotent),
+//! so a busy cache no longer forces a full flush+fsync of every page.
 
 use crate::bytesio::{crc32, put_u32, Reader};
 use crate::types::{DbError, DbResult};
@@ -12,6 +19,8 @@ use std::io::{Read, Seek, SeekFrom, Write};
 use std::path::Path;
 
 pub const PAGE_SIZE: usize = 4096;
+/// Buffer pool capacity in pages (4096 x 4 KiB = 16 MiB).
+pub const MAX_CACHE_PAGES: usize = 4096;
 const MAGIC: u32 = 0x4D53_464B; // "MSFK"
 
 pub struct Pager {
@@ -20,11 +29,16 @@ pub struct Pager {
     pub num_pages: u32,
     freelist_head: u32,
     cache: HashMap<u32, PageBuf>,
+    /// Circular eviction order over cached page ids (clock hand = index).
+    clock: Vec<u32>,
+    hand: usize,
+    max_cache: usize,
 }
 
 struct PageBuf {
     data: Box<[u8; PAGE_SIZE]>,
     dirty: bool,
+    referenced: bool,
 }
 
 impl Pager {
@@ -61,7 +75,72 @@ impl Pager {
             num_pages,
             freelist_head,
             cache: HashMap::new(),
+            clock: Vec::new(),
+            hand: 0,
+            max_cache: MAX_CACHE_PAGES,
         })
+    }
+
+    /// Number of pages currently resident in the buffer pool.
+    pub fn cached_pages(&self) -> usize {
+        self.cache.len()
+    }
+
+    /// Override the buffer pool capacity (used by tests to exercise
+    /// eviction without allocating thousands of pages).
+    pub fn set_cache_limit(&mut self, pages: usize) {
+        self.max_cache = pages.max(1);
+    }
+
+    fn cache_insert(&mut self, id: u32, data: Box<[u8; PAGE_SIZE]>, dirty: bool) -> DbResult<()> {
+        if let Some(pb) = self.cache.get_mut(&id) {
+            pb.data = data;
+            pb.dirty = pb.dirty || dirty;
+            pb.referenced = true;
+            return Ok(());
+        }
+        while self.cache.len() >= self.max_cache {
+            self.evict_one()?;
+        }
+        self.cache.insert(
+            id,
+            PageBuf {
+                data,
+                dirty,
+                referenced: true,
+            },
+        );
+        self.clock.push(id);
+        Ok(())
+    }
+
+    /// One clock-sweep step: advance the hand, clearing referenced bits,
+    /// until a victim is found; flush it if dirty and drop it.
+    fn evict_one(&mut self) -> DbResult<()> {
+        loop {
+            if self.clock.is_empty() {
+                return Ok(());
+            }
+            if self.hand >= self.clock.len() {
+                self.hand = 0;
+            }
+            let id = self.clock[self.hand];
+            let Some(pb) = self.cache.get(&id) else {
+                self.clock.swap_remove(self.hand);
+                continue;
+            };
+            if pb.referenced {
+                self.cache.get_mut(&id).unwrap().referenced = false;
+                self.hand += 1;
+                continue;
+            }
+            if pb.dirty {
+                self.flush_page(id)?;
+            }
+            self.cache.remove(&id);
+            self.clock.swap_remove(self.hand);
+            return Ok(());
+        }
     }
 
     pub fn read_page(&mut self, id: u32) -> DbResult<Vec<u8>> {
@@ -69,21 +148,14 @@ impl Pager {
             return Err(DbError::Corrupt(format!("page id {} out of range", id)));
         }
         if let Some(pb) = self.cache.get(&id) {
-            return Ok(pb.data.as_ref().to_vec());
+            let copy = pb.data.as_ref().to_vec();
+            self.cache.get_mut(&id).unwrap().referenced = true;
+            return Ok(copy);
         }
         let mut buf = vec![0u8; PAGE_SIZE];
         self.file
             .read_exact_at(&mut buf, id as u64 * PAGE_SIZE as u64)?;
-        if self.cache.len() > 4096 {
-            self.flush_all()?;
-        }
-        self.cache.insert(
-            id,
-            PageBuf {
-                data: Box::new(buf.as_slice().try_into().unwrap()),
-                dirty: false,
-            },
-        );
+        self.cache_insert(id, Box::new(buf.as_slice().try_into().unwrap()), false)?;
         Ok(buf)
     }
 
@@ -91,12 +163,9 @@ impl Pager {
         if id == 0 || id >= self.num_pages {
             return Err(DbError::Corrupt(format!("page id {} out of range", id)));
         }
-        let mut pb = PageBuf {
-            data: Box::new([0u8; PAGE_SIZE]),
-            dirty: true,
-        };
-        pb.data[..data.len().min(PAGE_SIZE)].copy_from_slice(&data[..data.len().min(PAGE_SIZE)]);
-        self.cache.insert(id, pb);
+        let mut data_buf = Box::new([0u8; PAGE_SIZE]);
+        data_buf[..data.len().min(PAGE_SIZE)].copy_from_slice(&data[..data.len().min(PAGE_SIZE)]);
+        self.cache_insert(id, data_buf, true)?;
         Ok(())
     }
 
@@ -113,13 +182,7 @@ impl Pager {
         if id == self.num_pages {
             self.num_pages += 1;
         }
-        self.cache.insert(
-            id,
-            PageBuf {
-                data: Box::new([0u8; PAGE_SIZE]),
-                dirty: true,
-            },
-        );
+        self.cache_insert(id, Box::new([0u8; PAGE_SIZE]), true)?;
         Ok(id)
     }
 

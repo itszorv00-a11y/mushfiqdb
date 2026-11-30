@@ -1,6 +1,6 @@
 //! Values, column types, rows, and the database error type.
 
-use crate::bytesio::{put_bytes, put_f64, put_i64, put_str, put_u16, put_u8, Reader};
+use crate::bytesio::{put_bytes, put_f64, put_i64, put_str, put_u16, put_u32, put_u8, Reader};
 use std::fmt;
 
 #[derive(Debug, Clone, PartialEq)]
@@ -161,6 +161,47 @@ impl Value {
             }
         }
         Ok(out)
+    }
+
+    /// Length-delimited key encoding for composite index entries: the first
+    /// component's extent is recoverable via [`decoded_key_len`], so a
+    /// secondary column's bytes never bleed into the primary-key suffix.
+    pub fn encode_key_delimited(&self) -> DbResult<Vec<u8>> {
+        match self {
+            Value::Int(i) => {
+                let mut out = Vec::with_capacity(9);
+                put_u8(&mut out, 1);
+                out.extend_from_slice(&(*i ^ i64::MIN).to_be_bytes());
+                Ok(out)
+            }
+            Value::Text(s) => {
+                let mut out = Vec::with_capacity(5 + s.len());
+                put_u8(&mut out, 3);
+                put_u32(&mut out, s.len() as u32);
+                out.extend_from_slice(s.as_bytes());
+                Ok(out)
+            }
+            v => Err(DbError::Bind(format!(
+                "{} cannot be indexed",
+                v.type_name()
+            ))),
+        }
+    }
+}
+
+/// Byte length of the first delimited component in a composite index key.
+pub fn decoded_key_len(bytes: &[u8]) -> DbResult<usize> {
+    match bytes.first() {
+        Some(&1) if bytes.len() >= 9 => Ok(9),
+        Some(&3) if bytes.len() >= 5 => {
+            let n = u32::from_le_bytes(bytes[1..5].try_into().unwrap()) as usize;
+            if bytes.len() >= 5 + n {
+                Ok(5 + n)
+            } else {
+                Err(DbError::Corrupt("truncated text key".into()))
+            }
+        }
+        _ => Err(DbError::Corrupt("bad index key".into())),
     }
 }
 

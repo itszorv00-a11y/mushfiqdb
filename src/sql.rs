@@ -145,6 +145,8 @@ pub struct SelectStmt {
     pub order: Vec<(ExprAst, bool)>,
     pub limit: Option<u64>,
     pub offset: Option<u64>,
+    /// Time-travel: read the table as of this commit timestamp.
+    pub as_of: Option<u64>,
 }
 
 #[derive(Debug, Clone)]
@@ -162,6 +164,15 @@ pub enum Stmt {
         values: Vec<Vec<Value>>,
     },
     Select(SelectStmt),
+    CreateIndex {
+        name: String,
+        table: String,
+        column: String,
+    },
+    DropIndex {
+        name: String,
+    },
+    ShowCommitTs,
     Update {
         table: String,
         sets: Vec<(String, ExprAst)>,
@@ -277,6 +288,10 @@ impl Parser {
         &self.toks[self.pos.min(self.toks.len() - 1)]
     }
 
+    fn peek2(&self) -> &Tok {
+        &self.toks[(self.pos + 1).min(self.toks.len() - 1)]
+    }
+
     fn next(&mut self) -> Tok {
         let t = self.peek().clone();
         self.pos += 1;
@@ -335,10 +350,33 @@ impl Parser {
 
     fn statement(&mut self) -> DbResult<Stmt> {
         if self.kw("CREATE") {
+            let save = self.pos;
+            self.next();
+            if self.eat_kw("INDEX") {
+                let name = self.ident()?;
+                self.expect_kw("ON")?;
+                let table = self.ident()?;
+                self.expect_sym("(")?;
+                let column = self.ident()?;
+                self.expect_sym(")")?;
+                return Ok(Stmt::CreateIndex {
+                    name,
+                    table,
+                    column,
+                });
+            }
+            self.pos = save;
             return self.create_table();
         }
         if self.kw("DROP") {
             self.next();
+            if self.eat_kw("INDEX") {
+                let name = self.ident()?;
+                if self.eat_kw("ON") {
+                    let _table = self.ident()?;
+                }
+                return Ok(Stmt::DropIndex { name });
+            }
             self.expect_kw("TABLE")?;
             let name = self.ident()?;
             return Ok(Stmt::DropTable { name });
@@ -374,6 +412,9 @@ impl Parser {
         }
         if self.kw("SHOW") {
             self.next();
+            if self.eat_kw("COMMIT_TS") {
+                return Ok(Stmt::ShowCommitTs);
+            }
             self.expect_kw("TABLES")?;
             return Ok(Stmt::ShowTables);
         }
@@ -516,6 +557,27 @@ impl Parser {
         }
         self.expect_kw("FROM")?;
         let from = self.parse_from_clause()?;
+        let as_of = if self.kw("AS")
+            && matches!(self.peek2(), Tok::Ident(w) if w.eq_ignore_ascii_case("OF"))
+        {
+            self.next();
+            self.next();
+            match self.next() {
+                Tok::Int(n) if n > 0 => Some(n as u64),
+                Tok::Num(n) if n > 0.0 => Some(n as u64),
+                t => {
+                    return Err(DbError::Parse(format!(
+                        "AS OF needs a positive commit timestamp, got {:?}",
+                        t
+                    )))
+                }
+            }
+        } else {
+            None
+        };
+        if as_of.is_some() && !matches!(from, FromClause::Table { .. }) {
+            return Err(DbError::Parse("AS OF only supports a single table".into()));
+        }
         let selection = self.where_clause()?;
         let mut group_by = Vec::new();
         if self.eat_kw("GROUP") {
@@ -574,6 +636,7 @@ impl Parser {
             order,
             limit,
             offset,
+            as_of,
         })
     }
 
@@ -598,8 +661,15 @@ impl Parser {
 
     fn table_ref_parts(&mut self) -> DbResult<(String, Option<String>)> {
         let name = self.ident()?;
-        let alias = if self.eat_kw("AS") {
-            Some(self.ident()?)
+        let alias = if self.kw("AS") {
+            let save = self.pos;
+            self.next();
+            if self.kw("OF") {
+                self.pos = save;
+                None
+            } else {
+                Some(self.ident()?)
+            }
         } else {
             None
         };

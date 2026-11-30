@@ -314,6 +314,19 @@ pub fn scan(
     root: u32,
     start: Option<&[u8]>,
 ) -> DbResult<Vec<(Vec<u8>, Vec<u8>)>> {
+    scan_until(pager, root, start, None)
+}
+
+/// Collect (key, value) pairs in key order from `start` up to (exclusive)
+/// `stop`. `None` bounds mean "beginning of tree" / "end of tree". Used by
+/// range scans over secondary indexes where the caller derives byte bounds
+/// from the delimited key encoding.
+pub fn scan_until(
+    pager: &mut Pager,
+    root: u32,
+    start: Option<&[u8]>,
+    stop_exclusive: Option<&[u8]>,
+) -> DbResult<Vec<(Vec<u8>, Vec<u8>)>> {
     let mut out = Vec::new();
     let mut page = match start {
         Some(k) => {
@@ -349,6 +362,11 @@ pub fn scan(
             if let Some(s) = start {
                 if k.as_slice() < s {
                     continue;
+                }
+            }
+            if let Some(e) = stop_exclusive {
+                if k.as_slice() >= e {
+                    return Ok(out);
                 }
             }
             out.push((k.clone(), v.clone()));
