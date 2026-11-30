@@ -1,0 +1,635 @@
+//! Minimal single-group Raft replication (bonus layer).
+//!
+//! Each node owns a full `Database` in its own data directory and one TCP
+//! listener shared by peers and clients. The elected leader accepts client
+//! SQL, appends it to the Raft log, replicates with AppendEntries, commits
+//! on majority acknowledgement, and applies committed entries to its own
+//! database in log order. Followers apply entries once the leader's
+//! commit index advances past them, so all nodes converge to the same
+//! sequence of applied statements.
+//!
+//! This is real Raft core (terms, randomized-election timeouts, vote
+//! persistence within a run, log matching, commit-index advancement), but
+//! deliberately minimal: no snapshotting, no membership change, no
+//! persistent Raft metadata across restarts.
+
+use crate::bytesio::{crc32, put_u32, put_u64, put_str, put_u8, Reader};
+use crate::engine::Database;
+use crate::types::{DbError, DbResult, Value};
+use std::collections::HashMap;
+use std::net::{TcpListener, TcpStream};
+use std::sync::mpsc::{self, Receiver, RecvTimeoutError, Sender};
+use std::sync::Arc;
+use std::time::{Duration, Instant};
+
+const MSG_REQUEST_VOTE: u8 = 1;
+const MSG_REQUEST_VOTE_RESP: u8 = 2;
+const MSG_APPEND_ENTRIES: u8 = 3;
+const MSG_APPEND_ENTRIES_RESP: u8 = 4;
+const MSG_CLIENT_SUBMIT: u8 = 10;
+const MSG_CLIENT_RESULT: u8 = 11;
+const MSG_NOT_LEADER: u8 = 12;
+
+const HEARTBEAT: Duration = Duration::from_millis(120);
+const RPC_TIMEOUT: Duration = Duration::from_millis(300);
+const ELECTION_MIN: u64 = 300;
+const ELECTION_MAX: u64 = 700;
+
+#[derive(Debug, Clone)]
+pub struct LogEntry {
+    pub term: u64,
+    pub index: u64,
+    pub sql: String,
+}
+
+#[derive(Debug)]
+pub enum Event {
+    Peer { stream: TcpStream },
+    ElectionTick,
+}
+
+struct Role {
+    term: u64,
+    voted_for: Option<u64>,
+    leader: Option<u64>,
+    votes_granted: usize,
+    /// next_index[(peer_id)] for leader; 0 unused
+    next_index: HashMap<u64, u64>,
+    match_index: HashMap<u64, u64>,
+}
+
+pub struct RaftNode {
+    pub id: u64,
+    peers: Vec<(u64, String)>,
+    db: Arc<Database>,
+    log: Vec<LogEntry>,
+    commit_index: u64,
+    applied: u64,
+    role: Role,
+    events: Receiver<Event>,
+    last_heartbeat: Instant,
+    election_deadline: Duration,
+    /// Client entry awaiting its exec result: (index, captured output).
+    pending_apply: Option<(u64, Option<String>)>,
+}
+
+fn frame(tag: u8, payload: &[u8]) -> Vec<u8> {
+    let mut buf = Vec::with_capacity(payload.len() + 9);
+    put_u32(&mut buf, payload.len() as u32 + 1);
+    put_u32(&mut buf, crc32(payload));
+    put_u8(&mut buf, tag);
+    buf.extend_from_slice(payload);
+    buf
+}
+
+fn encode_vote(term: u64, candidate: u64, last_idx: u64, last_term: u64) -> Vec<u8> {
+    let mut p = Vec::new();
+    put_u64(&mut p, term);
+    put_u64(&mut p, candidate);
+    put_u64(&mut p, last_idx);
+    put_u64(&mut p, last_term);
+    p
+}
+
+fn encode_append(
+    term: u64,
+    leader: u64,
+    prev_idx: u64,
+    prev_term: u64,
+    entries: &[LogEntry],
+    commit: u64,
+) -> Vec<u8> {
+    let mut p = Vec::new();
+    put_u64(&mut p, term);
+    put_u64(&mut p, leader);
+    put_u64(&mut p, prev_idx);
+    put_u64(&mut p, prev_term);
+    put_u64(&mut p, commit);
+    put_u64(&mut p, entries.len() as u64);
+    for e in entries {
+        put_u64(&mut p, e.term);
+        put_u64(&mut p, e.index);
+        put_str(&mut p, &e.sql);
+    }
+    p
+}
+
+impl RaftNode {
+    pub fn spawn(
+        id: u64,
+        listen: String,
+        peers: Vec<(u64, String)>,
+        data_dir: std::path::PathBuf,
+    ) -> DbResult<Sender<Event>> {
+        let db = Arc::new(Database::open(&data_dir)?);
+        let (tx, rx) = mpsc::channel();
+        let listener = TcpListener::bind(&listen)?;
+
+        let accept_tx = tx.clone();
+        std::thread::spawn(move || {
+            for stream in listener.incoming() {
+                match stream {
+                    Ok(s) => {
+                        if accept_tx.send(Event::Peer { stream: s }).is_err() {
+                            break;
+                        }
+                    }
+                    Err(_) => break,
+                }
+            }
+        });
+
+        let tick_tx = tx.clone();
+        std::thread::spawn(move || loop {
+            if tick_tx.send(Event::ElectionTick).is_err() {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(50));
+        });
+
+        let node = RaftNode {
+            id,
+            peers,
+            db,
+            log: Vec::new(),
+            commit_index: 0,
+            applied: 0,
+            role: Role {
+                term: 0,
+                voted_for: None,
+                leader: None,
+                votes_granted: 0,
+                next_index: HashMap::new(),
+                match_index: HashMap::new(),
+            },
+            events: rx,
+            last_heartbeat: Instant::now(),
+            election_deadline: random_deadline(),
+            pending_apply: None,
+        };
+        std::thread::spawn(move || node.run());
+        Ok(tx)
+    }
+
+    fn majority(&self) -> usize {
+        self.peers.len() / 2 + 1
+    }
+
+    fn run(mut self) {
+        loop {
+            let timeout = if self.is_leader() {
+                HEARTBEAT
+            } else {
+                if self.last_heartbeat.elapsed() > self.election_deadline {
+                    self.start_election();
+                }
+                Duration::from_millis(50)
+            };
+            match self.events.recv_timeout(timeout) {
+                Ok(Event::Peer { stream }) => self.handle_conn(stream),
+                Ok(Event::ElectionTick) => {}
+                Err(RecvTimeoutError::Timeout) => {
+                    if self.is_leader() {
+                        self.broadcast_append();
+                    }
+                }
+                Err(RecvTimeoutError::Disconnected) => break,
+            }
+        }
+    }
+
+    fn is_leader(&self) -> bool {
+        self.role.leader == Some(self.id)
+    }
+
+    fn last_log_index(&self) -> u64 {
+        self.log.last().map(|e| e.index).unwrap_or(0)
+    }
+
+    fn last_log_term(&self) -> u64 {
+        self.log.last().map(|e| e.term).unwrap_or(0)
+    }
+
+    fn start_election(&mut self) {
+        self.role.term += 1;
+        self.role.voted_for = Some(self.id);
+        self.role.leader = None;
+        self.role.votes_granted = 1;
+        self.election_deadline = random_deadline();
+        self.last_heartbeat = Instant::now();
+        let payload = encode_vote(
+            self.role.term,
+            self.id,
+            self.last_log_index(),
+            self.last_log_term(),
+        );
+        let mut granted = 1;
+        for (pid, addr) in &self.peers {
+            if *pid == self.id {
+                continue;
+            }
+            if let Some(resp) = self.rpc(*pid, addr, MSG_REQUEST_VOTE, &payload) {
+                if let Ok((term, vote)) = parse_vote_resp(&resp) {
+                    if term > self.role.term {
+                        self.role.term = term;
+                        self.role.voted_for = None;
+                        self.role.leader = None;
+                        return;
+                    }
+                    if vote && term == self.role.term {
+                        granted += 1;
+                    }
+                }
+            }
+        }
+        if granted >= self.majority() {
+            self.become_leader();
+        }
+    }
+
+    fn become_leader(&mut self) {
+        self.role.leader = Some(self.id);
+        let next = self.last_log_index() + 1;
+        self.role.next_index.clear();
+        self.role.match_index.clear();
+        for (pid, _) in &self.peers {
+            self.role.next_index.insert(*pid, next);
+            self.role.match_index.insert(*pid, 0);
+        }
+        self.broadcast_append();
+    }
+
+    /// Synchronous one-shot RPC; returns the response payload (tag stripped)
+    /// if the peer answered within the timeout.
+    fn rpc(&self, peer: u64, addr: &str, tag: u8, payload: &[u8]) -> Option<Vec<u8>> {
+        let _ = peer;
+        let mut stream = TcpStream::connect(addr).ok()?;
+        stream.set_read_timeout(Some(RPC_TIMEOUT)).ok();
+        stream.set_write_timeout(Some(RPC_TIMEOUT)).ok();
+        use std::io::Write;
+        stream.write_all(&frame(tag, payload)).ok()?;
+        read_frame(&mut stream).map(|p| p[1..].to_vec())
+    }
+
+    fn broadcast_append(&mut self) {
+        let addrs: Vec<(u64, String)> = self.peers.clone();
+        for (pid, addr) in addrs {
+            if pid == self.id {
+                continue;
+            }
+            let next = *self.role.next_index.get(&pid).unwrap_or(&1);
+            let prev_idx = next.saturating_sub(1);
+            let prev_term = self.term_at(prev_idx);
+            let entries: Vec<LogEntry> = self
+                .log
+                .iter()
+                .filter(|e| e.index >= next)
+                .take(64)
+                .cloned()
+                .collect();
+            let payload = encode_append(
+                self.role.term,
+                self.id,
+                prev_idx,
+                prev_term,
+                &entries,
+                self.commit_index,
+            );
+            if let Some(resp) = self.rpc(pid, &addr, MSG_APPEND_ENTRIES, &payload) {
+                if let Ok((term, success, match_idx)) = parse_append_resp(&resp) {
+                    if term > self.role.term {
+                        self.role.term = term;
+                        self.role.leader = None;
+                        self.role.voted_for = None;
+                        return;
+                    }
+                    if success {
+                        self.role.match_index.insert(pid, match_idx);
+                        self.role.next_index.insert(pid, match_idx + 1);
+                    } else if next > 1 {
+                        self.role.next_index.insert(pid, next - 1);
+                    }
+                }
+            }
+        }
+        self.advance_commit();
+    }
+
+    fn term_at(&self, index: u64) -> u64 {
+        if index == 0 {
+            return 0;
+        }
+        self.log
+            .iter()
+            .find(|e| e.index == index)
+            .map(|e| e.term)
+            .unwrap_or(0)
+    }
+
+    fn advance_commit(&mut self) {
+        if !self.is_leader() {
+            return;
+        }
+        let mut matches: Vec<u64> = self.role.match_index.values().copied().collect();
+        matches.push(self.last_log_index());
+        matches.sort_unstable();
+        let majority_idx = matches[matches.len().saturating_sub(self.majority())];
+        if majority_idx > self.commit_index {
+            self.commit_index = majority_idx;
+            self.apply_committed();
+            self.broadcast_append();
+        }
+    }
+
+    fn apply_committed(&mut self) {
+        while self.applied < self.commit_index {
+            self.applied += 1;
+            if let Some(e) = self.log.iter().find(|e| e.index == self.applied) {
+                let out = match self.db.exec(&e.sql) {
+                    Ok(res) => format_result(&res),
+                    Err(err) => format!("ERROR: {}", err),
+                };
+                if let Some((idx, slot)) = self.pending_apply.as_mut() {
+                    if *idx == self.applied {
+                        *slot = Some(out);
+                    }
+                }
+            }
+        }
+    }
+
+    fn handle_conn(&mut self, stream: TcpStream) {
+        let mut stream = stream;
+        stream.set_read_timeout(Some(Duration::from_secs(5))).ok();
+        let payload = match read_frame(&mut stream) {
+            Some(p) => p,
+            None => return,
+        };
+        let tag = payload[0];
+        let body = &payload[1..];
+        match tag {
+            MSG_REQUEST_VOTE => {
+                let (term, candidate, last_idx, last_term) = parse_vote(body);
+                let grant = self.handle_request_vote(term, candidate, last_idx, last_term);
+                let mut resp = Vec::new();
+                put_u64(&mut resp, self.role.term);
+                put_u8(&mut resp, grant as u8);
+                let _ = write_frame(&mut stream, &frame(MSG_REQUEST_VOTE_RESP, &resp));
+            }
+            MSG_APPEND_ENTRIES => {
+                let (term, leader, prev_idx, prev_term, entries, commit) =
+                    parse_append(body);
+                let resp = self.handle_append(term, leader, prev_idx, prev_term, entries, commit);
+                let _ = write_frame(&mut stream, &frame(MSG_APPEND_ENTRIES_RESP, &resp));
+            }
+            MSG_CLIENT_SUBMIT => {
+                let sql = String::from_utf8_lossy(body).into_owned();
+                let reply = self.handle_client(&sql);
+                let (tag, payload) = reply;
+                let _ = write_frame(&mut stream, &frame(tag, &payload));
+            }
+            _ => {}
+        }
+    }
+
+    fn handle_request_vote(
+        &mut self,
+        term: u64,
+        candidate: u64,
+        last_idx: u64,
+        last_term: u64,
+    ) -> bool {
+        if term > self.role.term {
+            self.role.term = term;
+            self.role.voted_for = None;
+            self.role.leader = None;
+        }
+        if term < self.role.term {
+            return false;
+        }
+        let up_to_date =
+            (last_term, last_idx) >= (self.last_log_term(), self.last_log_index());
+        let grant = up_to_date
+            && (self.role.voted_for.is_none() || self.role.voted_for == Some(candidate));
+        if grant {
+            self.role.voted_for = Some(candidate);
+            self.last_heartbeat = Instant::now();
+        }
+        grant
+    }
+
+    fn handle_append(
+        &mut self,
+        term: u64,
+        leader: u64,
+        prev_idx: u64,
+        prev_term: u64,
+        entries: Vec<LogEntry>,
+        commit: u64,
+    ) -> Vec<u8> {
+        let mut resp = Vec::new();
+        if term < self.role.term {
+            put_u64(&mut resp, self.role.term);
+            put_u8(&mut resp, 0);
+            put_u64(&mut resp, 0);
+            return resp;
+        }
+        self.role.term = term;
+        self.role.leader = Some(leader);
+        self.last_heartbeat = Instant::now();
+        self.election_deadline = random_deadline();
+
+        let success = if prev_idx == 0 {
+            true
+        } else {
+            self.term_at(prev_idx) == prev_term && prev_idx <= self.last_log_index()
+        };
+        if !success {
+            put_u64(&mut resp, self.role.term);
+            put_u8(&mut resp, 0);
+            put_u64(&mut resp, 0);
+            return resp;
+        }
+        for e in entries {
+            match self.log.iter().position(|x| x.index == e.index) {
+                Some(i) => {
+                    if self.log[i].term != e.term {
+                        self.log.truncate(i);
+                        self.log.push(e);
+                    }
+                }
+                None => self.log.push(e),
+            }
+        }
+        if commit > self.commit_index {
+            self.commit_index = commit.min(self.last_log_index());
+            self.apply_committed();
+        }
+        let match_idx = self.last_log_index();
+        put_u64(&mut resp, self.role.term);
+        put_u8(&mut resp, 1);
+        put_u64(&mut resp, match_idx);
+        resp
+    }
+
+    fn handle_client(&mut self, sql: &str) -> (u8, Vec<u8>) {
+        if !self.is_leader() {
+            let leader_addr = self
+                .role
+                .leader
+                .and_then(|id| self.peers.iter().find(|(pid, _)| *pid == id))
+                .map(|(_, a)| a.clone())
+                .unwrap_or_default();
+            return (MSG_NOT_LEADER, leader_addr.into_bytes());
+        }
+        self.log.push(LogEntry {
+            term: self.role.term,
+            index: self.last_log_index() + 1,
+            sql: sql.to_string(),
+        });
+        let my_index = self.last_log_index();
+        self.pending_apply = Some((my_index, None));
+        self.broadcast_append();
+        let reply = match self.pending_apply.take() {
+            Some((idx, Some(out))) if idx == my_index && self.commit_index >= my_index => {
+                (MSG_CLIENT_RESULT, out.into_bytes())
+            }
+            _ if self.commit_index >= my_index => {
+                (MSG_CLIENT_RESULT, b"OK".to_vec())
+            }
+            _ => (
+                MSG_CLIENT_RESULT,
+                b"ERROR: commit timed out".to_vec(),
+            ),
+        };
+        reply
+    }
+}
+
+fn format_result(res: &crate::engine::QueryResult) -> String {
+    let mut out = String::new();
+    out.push_str(&res.headers.join(" | "));
+    out.push('\n');
+    for row in &res.rows {
+        let cells: Vec<String> = row.iter().map(format_value).collect();
+        out.push_str(&cells.join(" | "));
+        out.push('\n');
+    }
+    out
+}
+
+pub fn format_value(v: &Value) -> String {
+    match v {
+        Value::Null => "NULL".into(),
+        Value::Int(i) => i.to_string(),
+        Value::Float(f) => f.to_string(),
+        Value::Text(s) => s.clone(),
+        Value::Bool(b) => b.to_string(),
+    }
+}
+
+fn random_deadline() -> Duration {
+    // Cheap per-process jitter; correctness does not depend on entropy.
+    let nanos = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.subsec_nanos())
+        .unwrap_or(0) as u64;
+    let jitter = ELECTION_MIN + nanos % (ELECTION_MAX - ELECTION_MIN);
+    Duration::from_millis(jitter)
+}
+
+fn parse_vote(p: &[u8]) -> (u64, u64, u64, u64) {
+    let mut r = Reader::new(p);
+    let term = r.u64().unwrap_or(0);
+    let cand = r.u64().unwrap_or(0);
+    let idx = r.u64().unwrap_or(0);
+    let t = r.u64().unwrap_or(0);
+    (term, cand, idx, t)
+}
+
+fn parse_vote_resp(p: &[u8]) -> DbResult<(u64, bool)> {
+    let mut r = Reader::new(p);
+    let term = r.u64()?;
+    let vote = r.u8()? != 0;
+    Ok((term, vote))
+}
+
+fn parse_append(
+    p: &[u8],
+) -> (u64, u64, u64, u64, Vec<LogEntry>, u64) {
+    let mut r = Reader::new(p);
+    let term = r.u64().unwrap_or(0);
+    let leader = r.u64().unwrap_or(0);
+    let prev_idx = r.u64().unwrap_or(0);
+    let prev_term = r.u64().unwrap_or(0);
+    let commit = r.u64().unwrap_or(0);
+    let n = r.u64().unwrap_or(0);
+    let mut entries = Vec::new();
+    for _ in 0..n {
+        let eterm = r.u64().unwrap_or(0);
+        let eidx = r.u64().unwrap_or(0);
+        let sql = r.string().unwrap_or_default();
+        entries.push(LogEntry {
+            term: eterm,
+            index: eidx,
+            sql,
+        });
+    }
+    (term, leader, prev_idx, prev_term, entries, commit)
+}
+
+fn parse_append_resp(p: &[u8]) -> DbResult<(u64, bool, u64)> {
+    let mut r = Reader::new(p);
+    let term = r.u64()?;
+    let success = r.u8()? != 0;
+    let match_idx = r.u64()?;
+    Ok((term, success, match_idx))
+}
+
+fn read_frame(stream: &mut TcpStream) -> Option<Vec<u8>> {
+    use std::io::Read;
+    let mut len_buf = [0u8; 4];
+    stream.read_exact(&mut len_buf).ok()?;
+    let len = u32::from_le_bytes(len_buf) as usize;
+    if len == 0 || len > 64 * 1024 * 1024 {
+        return None;
+    }
+    let mut crc_buf = [0u8; 4];
+    stream.read_exact(&mut crc_buf).ok()?;
+    let mut payload = vec![0u8; len];
+    stream.read_exact(&mut payload).ok()?;
+    if crc32(&payload[1..]) != u32::from_le_bytes(crc_buf) {
+        return None;
+    }
+    Some(payload)
+}
+
+fn write_frame(stream: &mut TcpStream, data: &[u8]) -> DbResult<()> {
+    use std::io::Write;
+    stream.write_all(data)?;
+    stream.flush()?;
+    Ok(())
+}
+
+/// Client-side helper used by tests and the `raft-client` CLI mode.
+pub struct RaftClient;
+
+impl RaftClient {
+    pub fn submit(addr: &str, sql: &str) -> DbResult<String> {
+        let mut stream = TcpStream::connect(addr)?;
+        stream
+            .set_read_timeout(Some(Duration::from_secs(10)))
+            .ok();
+        write_frame(&mut stream, &frame(MSG_CLIENT_SUBMIT, sql.as_bytes()))?;
+        let payload =
+            read_frame(&mut stream).ok_or_else(|| DbError::Io("no reply".into()))?;
+        match payload[0] {
+            MSG_CLIENT_RESULT => Ok(String::from_utf8_lossy(&payload[1..]).into_owned()),
+            MSG_NOT_LEADER => {
+                let leader = String::from_utf8_lossy(&payload[1..]).into_owned();
+                Err(DbError::NotLeader(leader))
+            }
+            _ => Err(DbError::Io("unexpected reply".into())),
+        }
+    }
+}
